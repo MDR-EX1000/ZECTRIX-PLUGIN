@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 from PIL import Image, UnidentifiedImageError
 
 from usage_image import (
+    CPA_MGMT_KEY_FILE,
     IMAGE_HEIGHT,
     IMAGE_WIDTH,
     UsageImageError,
@@ -522,7 +523,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--provider",
-        choices=("both", "kimi", "deepseek", "agy"),
+        choices=("both", "gpt", "deepseek", "agy"),
         default="both",
         help="Usage provider to query when generating (default: both)",
     )
@@ -592,12 +593,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable dithering and use server-side hard thresholding",
     )
     parser.add_argument(
-        "--kimi-api-key-file",
+        "--cpa-mgmt-key-file",
         default=os.getenv(
-            "KIMI_API_KEY_FILE",
-            "~/.config/zectrix/kimi_api_key",
+            "CPA_MGMT_KEY_FILE",
+            CPA_MGMT_KEY_FILE,
         ),
-        help="Fallback Kimi API key file used during generation",
+        help="Fallback CPA management key file used during generation",
     )
     return parser
 
@@ -635,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
             image_bytes, collection = generate_usage_image(
                 args.provider,
                 timeout=args.timeout,
-                kimi_api_key_file=args.kimi_api_key_file,
+                cpa_mgmt_key_file=args.cpa_mgmt_key_file,
                 design=args.design,
             )
             output_path = args.output or _default_output_path(args.design)

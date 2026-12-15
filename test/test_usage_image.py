@@ -1,28 +1,40 @@
 import io
+import os
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
 
 import usage_image
-from api_usage import DeepSeekUsageError, KimiUsageError
+from api_usage import DeepSeekUsageError, GptUsageError
 
 
-KIMI_USAGE = {
+GPT_USAGE = {
     "5h": {
         "remaining_percent": 25.0,
         "used_percent": 75.0,
-        "reset_time": "2026-07-17T15:00:00Z",
-        "reset_in": "3h",
+        "reset_time": "12-15 17:29",
+        "reset_in": "3h4m",
     },
     "week": {
         "remaining_percent": 67.5,
         "used_percent": 32.5,
-        "reset_time": "2026-07-22T15:00:00Z",
-        "reset_in": "5d3h",
+        "reset_time": "12-22 00:21",
+        "reset_in": "6d9h",
     },
-    "user_level": "Moderato",
+    "user_level": "PLUS",
+}
+
+GPT_METRICS = {
+    "cost_usd": 6.64,
+    "cache_hit_percent": 94.81,
+    "keys": [
+        {"label": "Workspace", "cost_usd": 6.637},
+        {"label": "KEY …AB12", "cost_usd": 0.003},
+    ],
 }
 
 DEEPSEEK_USAGE = {
@@ -80,7 +92,7 @@ class UsageImageTests(unittest.TestCase):
 
     def test_ring_gauge_design_renders_400x300(self):
         png = usage_image.render_usage_image(
-            KIMI_USAGE,
+            GPT_USAGE,
             DEEPSEEK_USAGE,
             updated_at=datetime(
                 2026,
@@ -100,8 +112,9 @@ class UsageImageTests(unittest.TestCase):
 
     def test_big_design_renders_400x300_with_black_metrics_band(self):
         png = usage_image.render_usage_image(
-            KIMI_USAGE,
+            GPT_USAGE,
             DEEPSEEK_USAGE,
+            gpt_metrics=GPT_METRICS,
             updated_at=datetime(
                 2026,
                 7,
@@ -118,9 +131,34 @@ class UsageImageTests(unittest.TestCase):
             self.assertEqual(image.mode, "1")
             self.assertEqual(image.getpixel((0, 250)), 0)
 
+    def test_big_cpa_band_shows_aggregates_and_each_key(self):
+        canvas = usage_image._Canvas()
+        usage_image._draw_v3_cpa_metrics(
+            canvas, GPT_METRICS, datetime(2026, 12, 15, tzinfo=timezone.utc)
+        )
+        text = [operation[1] for operation in canvas._text_ops]
+        for value in ("$6.64", "94.8%", "Workspace", "KEY …AB12", "<$0.01"):
+            self.assertIn(value, text)
+
+    def test_big_cpa_band_rotates_extra_keys(self):
+        labels = [f"KEY {index:02d}" for index in range(1, 7)]
+        metrics = {
+            **GPT_METRICS,
+            "keys": [{"label": label, "cost_usd": 0} for label in labels],
+        }
+        moment = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        screens = []
+        for when in (moment, moment + timedelta(minutes=15)):
+            canvas = usage_image._Canvas()
+            usage_image._draw_v3_cpa_metrics(canvas, metrics, when)
+            screens.append({operation[1] for operation in canvas._text_ops})
+
+        self.assertEqual(set(labels) & (screens[0] | screens[1]), set(labels))
+        self.assertFalse(set(labels) & screens[0] & screens[1])
+
     def test_big_design_uses_whole_number_quota_percentages(self):
         canvas = usage_image._Canvas()
-        usage_image._draw_v3_kimi(canvas, KIMI_USAGE)
+        usage_image._draw_v3_gpt(canvas, GPT_USAGE)
 
         text_values = [operation[1] for operation in canvas._text_ops]
         self.assertIn("25", text_values)
@@ -223,11 +261,11 @@ class UsageImageTests(unittest.TestCase):
     def test_big_design_credit_lockup_is_centered_and_subtle(self):
         canvas = usage_image._Canvas()
         logo = Image.new("L", (24, 24), color=0)
-        usage_image._draw_v3_kimi(
+        usage_image._draw_v3_gpt(
             canvas,
-            KIMI_USAGE,
+            GPT_USAGE,
             deepseek_logo=logo,
-            kimi_logo=logo,
+            gpt_logo=logo,
         )
 
         credit_operations = [
@@ -357,7 +395,7 @@ class UsageImageTests(unittest.TestCase):
 
     def test_renders_400x300_1bit_png(self):
         png = usage_image.render_usage_image(
-            KIMI_USAGE,
+            GPT_USAGE,
             DEEPSEEK_USAGE,
             updated_at=datetime(
                 2026,
@@ -380,7 +418,7 @@ class UsageImageTests(unittest.TestCase):
 
     def test_progress_bar_matches_percentage(self):
         png = usage_image.render_usage_image(
-            KIMI_USAGE,
+            GPT_USAGE,
             DEEPSEEK_USAGE,
             updated_at=datetime(
                 2026,
@@ -414,8 +452,8 @@ class UsageImageTests(unittest.TestCase):
     def test_collect_usage_keeps_successful_provider(self):
         with (
             patch(
-                "usage_image.usage_kimi",
-                side_effect=KimiUsageError("Kimi unavailable"),
+                "usage_image.usage_gpt",
+                side_effect=GptUsageError("GPT unavailable"),
             ),
             patch(
                 "usage_image.usage_deepseek",
@@ -424,20 +462,56 @@ class UsageImageTests(unittest.TestCase):
         ):
             result = usage_image.collect_usage(
                 "both",
-                kimi_api_key="kimi-key",
+                gpt_api_key="gpt-key",
                 deepseek_dashboard_token="dashboard-token",
             )
 
-        self.assertIsNone(result.kimi)
+        self.assertIsNone(result.gpt)
         self.assertEqual(result.deepseek, DEEPSEEK_USAGE)
-        self.assertEqual(result.errors, {"kimi": "Kimi unavailable"})
+        self.assertEqual(result.errors, {"gpt": "GPT unavailable"})
         self.assertTrue(result.has_data)
+
+    def test_generate_big_uses_cpa_file_for_quota_and_metrics(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"CPA_MGMT_KEY": ""}),
+            patch("usage_image.usage_gpt", return_value=GPT_USAGE) as mock_quota,
+            patch("usage_image.usage_gpt_metrics", return_value=GPT_METRICS) as mock_metrics,
+            patch("usage_image.usage_deepseek") as mock_deepseek,
+        ):
+            key_file = Path(directory) / "cpa_mgmt_key"
+            key_file.write_text("test-cpa-key\n", encoding="utf-8")
+            png, result = usage_image.generate_usage_image(
+                "gpt", cpa_mgmt_key_file=key_file, design="big"
+            )
+
+        mock_quota.assert_called_once_with(api_key="test-cpa-key", timeout=10)
+        mock_metrics.assert_called_once_with(api_key="test-cpa-key", timeout=10)
+        mock_deepseek.assert_not_called()
+        self.assertEqual(result.gpt_metrics, GPT_METRICS)
+        with Image.open(io.BytesIO(png)) as image:
+            self.assertEqual(image.size, (400, 300))
+
+    def test_generate_big_keeps_quota_when_cpa_metrics_fail(self):
+        with (
+            patch("usage_image.usage_gpt", return_value=GPT_USAGE),
+            patch(
+                "usage_image.usage_gpt_metrics",
+                side_effect=GptUsageError("CPA metrics unavailable"),
+            ),
+        ):
+            _, result = usage_image.generate_usage_image(
+                "gpt", gpt_api_key="test-cpa-key", design="big"
+            )
+
+        self.assertEqual(result.gpt, GPT_USAGE)
+        self.assertEqual(result.errors, {"gpt_metrics": "CPA metrics unavailable"})
 
     def test_generate_rejects_when_all_providers_fail(self):
         with (
             patch(
-                "usage_image.usage_kimi",
-                side_effect=KimiUsageError("Kimi unavailable"),
+                "usage_image.usage_gpt",
+                side_effect=GptUsageError("GPT unavailable"),
             ),
             patch(
                 "usage_image.usage_deepseek",
@@ -449,14 +523,14 @@ class UsageImageTests(unittest.TestCase):
                 "No usage provider returned data",
             ):
                 usage_image.generate_usage_image(
-                    kimi_api_key="kimi-key",
+                    gpt_api_key="gpt-key",
                     deepseek_dashboard_token="dashboard-token",
                 )
 
     def test_rejects_timezone_naive_updated_at(self):
         with self.assertRaisesRegex(ValueError, "timezone-aware"):
             usage_image.render_usage_image(
-                KIMI_USAGE,
+                GPT_USAGE,
                 DEEPSEEK_USAGE,
                 updated_at=datetime(2026, 7, 17),
             )

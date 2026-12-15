@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -14,10 +15,12 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 
-KIMI_USAGE_URL = "https://api.kimi.com/coding/v1/usages"
+CPA_QUOTA_URL = "https://38.207.166.116.sslip.io:9443/usage/quota"
+CPA_BY_KEY_URL = "https://38.207.166.116.sslip.io:9443/usage/by-key"
+CPA_KEY_LABELS_FILE = "~/.config/zectrix/cpa_key_labels.json"
 DEEPSEEK_USAGE_AMOUNT_URL = (
     "https://platform.deepseek.com/api/v0/usage/by_api_key/amount"
 )
@@ -25,12 +28,7 @@ DEEPSEEK_USAGE_COST_URL = (
     "https://platform.deepseek.com/api/v0/usage/by_api_key/cost"
 )
 DEEPSEEK_DASHBOARD_TOKEN_FILE = "~/.config/zectrix/deepseek_dashboard_token"
-_FIVE_HOURS_IN_SECONDS = 5 * 60 * 60
 _DEEPSEEK_DISPLAY_PLACES = Decimal("0.1")
-KIMI_USER_LEVEL_MAP = {
-    "LEVEL_BASIC": "Moderato",
-    "LEVEL_INTERMEDIATE": "Allegretto",
-}
 DEFAULT_AGY_BIN_CANDIDATES = (
     "~/.local/bin/agy",
     "~/.gemini/antigravity-cli/bin/agy",
@@ -39,10 +37,15 @@ DEFAULT_AGY_PROXY = "http://127.0.0.1:7890"
 AGY_LOG_GLOB = "~/.gemini/antigravity-cli/log/cli-*.log"
 AGY_PLAN_MAP_FILE = "~/.config/zectrix/agy_plans.json"
 _AGY_AUTH_LOG_RE = re.compile(r"authenticated successfully as (\S+@\S+)")
+_CPA_COUNTDOWN_RE = re.compile(
+    r"(?:(\d+)天\s*)?(?:(\d+)小时\s*)?(?:(\d+)分钟?\s*)?后重置"
+)
+_CPA_KEY_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,23}")
+_CPA_MASKED_KEY_SUFFIX_RE = re.compile(r"(?:\.{3}|…)([A-Za-z0-9_-]{4})$")
 
 
-class KimiUsageError(RuntimeError):
-    """Raised when Kimi usage information cannot be retrieved or parsed."""
+class GptUsageError(RuntimeError):
+    """Raised when GPT subscription quota cannot be retrieved or parsed."""
 
 
 class DeepSeekUsageError(RuntimeError):
@@ -64,44 +67,6 @@ def _as_number(value: Any) -> float | None:
         except ValueError:
             return None
     return None
-
-
-def _used_percent(quota: Any) -> float | None:
-    if not isinstance(quota, dict):
-        return None
-
-    limit = _as_number(quota.get("limit"))
-    if limit is None or limit <= 0:
-        return None
-
-    used = _as_number(quota.get("used"))
-    if used is None:
-        remaining = _as_number(quota.get("remaining"))
-        if remaining is None:
-            return None
-        used = limit - remaining
-
-    percentage = max(0.0, min(100.0, used / limit * 100.0))
-    return round(percentage, 2)
-
-
-def _remaining_percent(quota: Any) -> float | None:
-    if not isinstance(quota, dict):
-        return None
-
-    limit = _as_number(quota.get("limit"))
-    if limit is None or limit <= 0:
-        return None
-
-    remaining = _as_number(quota.get("remaining"))
-    if remaining is None:
-        used = _as_number(quota.get("used"))
-        if used is None:
-            return None
-        remaining = limit - used
-
-    percentage = max(0.0, min(100.0, remaining / limit * 100.0))
-    return round(percentage, 2)
 
 
 def _reset_time(quota: Any) -> str | None:
@@ -149,107 +114,61 @@ def _reset_in(reset_time: str | None, now: datetime) -> str | None:
     return f"{rounded_hours}h"
 
 
-def _window_seconds(window: Any) -> float | None:
-    if not isinstance(window, dict):
+def _compact_countdown(countdown: Any) -> str | None:
+    """Convert a CPA countdown to at most two ASCII time units."""
+
+    if not isinstance(countdown, str):
+        return None
+    text = countdown.strip()
+    if text == "已重置":
+        return "now"
+    match = _CPA_COUNTDOWN_RE.fullmatch(text)
+    if match is None or not any(match.groups()):
         return None
 
-    duration = _as_number(window.get("duration"))
-    if duration is None:
-        return None
-
-    unit = str(window.get("timeUnit", window.get("time_unit", ""))).upper()
-    if "MINUTE" in unit:
-        return duration * 60
-    if "HOUR" in unit:
-        return duration * 60 * 60
-    if "DAY" in unit:
-        return duration * 24 * 60 * 60
-    if "SECOND" in unit or not unit:
-        return duration
-    return None
+    days, hours, minutes = (int(value or 0) for value in match.groups())
+    if days:
+        return f"{days}d{hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h{minutes}m" if minutes else f"{hours}h"
+    return f"{minutes}m" if minutes else "now"
 
 
-def _five_hour_quota(payload: dict[str, Any]) -> dict[str, Any] | None:
-    limits = payload.get("limits")
-    if not isinstance(limits, list):
-        return None
+def _gpt_quota_window(quota: dict[str, Any], period: str, window: str) -> dict[str, Any]:
+    def percent(suffix: str) -> float:
+        field = f"{period}_{window}_{suffix}_pct"
+        value = _cpa_number(quota.get(field))
+        if value is None:
+            raise GptUsageError(f"GPT quota response has an invalid or missing {field}")
+        return value
 
-    for item in limits:
-        if not isinstance(item, dict):
-            continue
-        seconds = _window_seconds(item.get("window"))
-        if seconds != _FIVE_HOURS_IN_SECONDS:
-            continue
-        detail = item.get("detail")
-        return detail if isinstance(detail, dict) else item
-    return None
+    return {
+        "remaining_percent": percent("left"),
+        "used_percent": percent("used"),
+        "reset_time": quota.get(f"{period}_reset_cst"),
+        "reset_in": _compact_countdown(quota.get(f"{period}_countdown")),
+    }
 
 
-def _http_error_message(body: str, status: int) -> str:
+def _cpa_number(value: Any) -> float | None:
     try:
-        payload = json.loads(body)
-    except json.JSONDecodeError:
-        return f"Kimi usage request failed with HTTP {status}"
-
-    if isinstance(payload, dict):
-        error = payload.get("error")
-        if isinstance(error, dict) and isinstance(error.get("message"), str):
-            return f"Kimi usage request failed with HTTP {status}: {error['message']}"
-        if isinstance(payload.get("message"), str):
-            return f"Kimi usage request failed with HTTP {status}: {payload['message']}"
-    return f"Kimi usage request failed with HTTP {status}"
+        number = _as_number(value)
+    except OverflowError:
+        return None
+    return number if number is not None and math.isfinite(number) else None
 
 
-def usage_kimi(
-    api_key: str | None = None,
-    *,
-    timeout: float = 10.0,
-) -> dict[str, Any]:
-    """Return the current Kimi Coding usage summary.
-
-    Args:
-        api_key: Kimi Coding API key. Defaults to ``KIMI_API_KEY``.
-        timeout: HTTP request timeout in seconds.
-
-    Returns:
-        A dictionary with the following shape. Reset times are UTC ISO 8601
-        strings returned by Kimi. ``reset_in`` uses rounded integer minutes
-        below one hour, rounded integer hours up to 24 hours, and ``AdBh``
-        above 24 hours. ``user_level`` uses the display name from
-        ``KIMI_USER_LEVEL_MAP`` and falls back to Kimi's raw membership value
-        for unknown levels.
-
-        {
-            "5h": {
-                "remaining_percent": 100.0,
-                "used_percent": 0.0,
-                "reset_time": "2026-07-17T11:47:43.520574Z",
-                "reset_in": "3h",
-            },
-            "week": {
-                "remaining_percent": 88.0,
-                "used_percent": 12.0,
-                "reset_time": "2026-07-23T15:47:43.520574Z",
-                "reset_in": "6d7h",
-            },
-            "user_level": "Moderato",
-        }
-
-    Raises:
-        KimiUsageError: If the API key is missing, the request fails, or the
-            response is not a JSON object.
-    """
-
-    key = api_key or os.getenv("KIMI_API_KEY")
+def _cpa_payload(url: str, api_key: str | None, timeout: float) -> dict[str, Any]:
+    key = (api_key or os.getenv("CPA_MGMT_KEY", "")).strip()
     if not key:
-        raise KimiUsageError(
-            "Kimi API key is missing; pass api_key or set KIMI_API_KEY"
+        raise GptUsageError(
+            "CPA management key is missing; pass api_key or set CPA_MGMT_KEY"
         )
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
 
     request = Request(
-        KIMI_USAGE_URL,
+        url,
         headers={
             "Authorization": f"Bearer {key}",
             "Accept": "application/json",
@@ -259,51 +178,101 @@ def usage_kimi(
     )
 
     try:
-        with urlopen(request, timeout=timeout) as response:
-            raw_body = response.read().decode("utf-8")
+        # Only CPA bypasses the host proxy, which rejects this HTTPS endpoint.
+        with build_opener(ProxyHandler({})).open(request, timeout=timeout) as response:
+            raw_body = response.read()
     except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise KimiUsageError(_http_error_message(body, exc.code)) from exc
+        raise GptUsageError(f"CPA usage request failed with HTTP {exc.code}") from exc
     except URLError as exc:
-        reason = getattr(exc, "reason", exc)
-        raise KimiUsageError(f"Kimi usage request failed: {reason}") from exc
+        raise GptUsageError(f"CPA usage request failed: {exc.reason}") from exc
     except TimeoutError as exc:
-        raise KimiUsageError("Kimi usage request timed out") from exc
+        raise GptUsageError("CPA usage request timed out") from exc
+    except OSError as exc:
+        raise GptUsageError(f"CPA usage request failed: {exc}") from exc
 
     try:
         payload = json.loads(raw_body)
-    except json.JSONDecodeError as exc:
-        raise KimiUsageError("Kimi usage response is not valid JSON") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise GptUsageError("CPA usage response is not valid JSON") from exc
     if not isinstance(payload, dict):
-        raise KimiUsageError("Kimi usage response must be a JSON object")
+        raise GptUsageError("CPA usage response must be a JSON object")
+    return payload
 
-    five_hour = _five_hour_quota(payload)
-    weekly = payload.get("usage")
-    user = payload.get("user")
-    membership = user.get("membership") if isinstance(user, dict) else None
-    user_level = membership.get("level") if isinstance(membership, dict) else None
-    five_hour_reset = _reset_time(five_hour)
-    weekly_reset = _reset_time(weekly)
-    now = datetime.now(timezone.utc)
+
+def usage_gpt(
+    api_key: str | None = None,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Read the CPA 5-hour and weekly GPT quota using ``CPA_MGMT_KEY``.
+
+    An explicit ``api_key`` overrides the environment. Reset times are passed
+    through in the server's UTC+8 format; countdowns are shortened for display.
+    """
+
+    quota = _cpa_payload(CPA_QUOTA_URL, api_key, timeout).get("quota")
+    if not isinstance(quota, dict):
+        raise GptUsageError("GPT quota response must contain a quota object")
 
     return {
-        "5h": {
-            "remaining_percent": _remaining_percent(five_hour),
-            "used_percent": _used_percent(five_hour),
-            "reset_time": five_hour_reset,
-            "reset_in": _reset_in(five_hour_reset, now),
-        },
-        "week": {
-            "remaining_percent": _remaining_percent(weekly),
-            "used_percent": _used_percent(weekly),
-            "reset_time": weekly_reset,
-            "reset_in": _reset_in(weekly_reset, now),
-        },
-        "user_level": (
-            KIMI_USER_LEVEL_MAP.get(user_level, user_level)
-            if isinstance(user_level, str)
-            else None
-        ),
+        "5h": _gpt_quota_window(quota, "primary", "5h"),
+        "week": _gpt_quota_window(quota, "secondary", "7d"),
+        "user_level": str(quota.get("plan_type") or "plus").upper(),
+    }
+
+
+def _cpa_key_labels() -> dict[str, Any]:
+    path = Path(os.getenv("CPA_KEY_LABELS_FILE") or CPA_KEY_LABELS_FILE).expanduser()
+    try:
+        labels = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return labels if isinstance(labels, dict) else {}
+
+
+def usage_gpt_metrics(
+    api_key: str | None = None,
+    *,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Read today's CPA cost and cache rate across keys and the per-key costs."""
+
+    payload = _cpa_payload(CPA_BY_KEY_URL, api_key, timeout)
+    totals = payload.get("totals")
+    today = totals.get("today") if isinstance(totals, dict) else None
+    by_key = payload.get("by_key")
+    rows = by_key.get("today") if isinstance(by_key, dict) else None
+    if not isinstance(today, dict) or not isinstance(rows, list):
+        raise GptUsageError("CPA usage response is missing today's totals or key data")
+
+    labels = _cpa_key_labels()
+    keys = []
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            continue
+        masked = row.get("api_key_masked")
+        alias = labels.get(masked) if isinstance(masked, str) else None
+        for candidate in (alias, row.get("label")):
+            label = candidate.strip() if isinstance(candidate, str) else ""
+            if (
+                _CPA_KEY_LABEL_RE.fullmatch(label)
+                and not label.lower().startswith(("sk-", "cpa-mgmt-"))
+                and label != api_key
+            ):
+                break
+        else:
+            suffix = (
+                _CPA_MASKED_KEY_SUFFIX_RE.search(masked)
+                if isinstance(masked, str)
+                else None
+            )
+            label = f"KEY …{suffix[1]}" if suffix else f"KEY {index:02d}"
+        keys.append({"label": label, "cost_usd": _cpa_number(row.get("total_cost_usd"))})
+
+    return {
+        "cost_usd": _cpa_number(today.get("total_cost_usd")),
+        "cache_hit_percent": _cpa_number(today.get("cache_hit_rate_pct")),
+        "keys": keys,
     }
 
 

@@ -3,7 +3,7 @@
 这个目录按职责分成三层：
 
 ```text
-api_usage.py    获取并规范化 Kimi / DeepSeek 用量
+api_usage.py    获取并规范化 GPT (VMISS CPA) / DeepSeek / AGY 用量
 usage_image.py  生成 400x300 1-bit 黑白 PNG
 push_usage.py   通过 Zectrix Open API 推送图片
 ```
@@ -15,14 +15,15 @@ cd /data/CODE/ZECTRIX
 python3 -m pip install -r requirements.txt
 ```
 
-Kimi 继续支持 `KIMI_API_KEY`。为了让 cron 不依赖 shell 初始化文件，也可以
-将 Key 以纯文本保存到：
+GPT 从 VMISS CPA 获取配额。凭据可设为 `CPA_MGMT_KEY`，也可以保存在
+以下文件中（权限 `600`），便于 systemd 或 cron 读取：
 
 ```text
-~/.config/zectrix/kimi_api_key
+~/.config/zectrix/cpa_mgmt_key
 ```
 
-DeepSeek Dashboard Token 继续使用：
+生成和推送脚本都支持 `--provider gpt`；可通过 `--cpa-mgmt-key-file` 或
+`CPA_MGMT_KEY_FILE` 指定其他凭据文件。DeepSeek Dashboard Token 继续使用：
 
 ```text
 ~/.config/zectrix/deepseek_dashboard_token
@@ -59,7 +60,13 @@ Slogan 仍然保持原有的 14 条轮换和英文/中文隔天交替。当前�
 
 - `daily-grid`：V1，横向用量网格版，参与自动轮换
 - `ring-gauge`：V2，环形配额仪表盘，参与自动轮换
-- `big`：V3，突出 WEEK 大数字并使用黑色 DeepSeek 指标区，不参与自动轮换
+- `big`：V3，上半屏突出 GPT 周配额和 5 小时配额，下半屏显示 CPA 今日美元
+  估算总额、总体缓存命中率和各 Key 的估算金额。超过 4 个 Key 时每 15 分钟
+  切换一组。此设计不参与自动轮换。
+
+可以在 `~/.config/zectrix/cpa_key_labels.json` 中为 `big` 页配置 Key 别名。
+JSON 的键使用 CPA 返回的 `api_key_masked`，值是显示名称，例如
+`{"sk-example...AB12": "workspace"}`。也可通过 `CPA_KEY_LABELS_FILE` 指定配置路径。
 
 ```bash
 # 查看可用设计

@@ -2,6 +2,7 @@ import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +11,7 @@ from PIL import Image
 
 import push_usage
 import usage_image
-from test.test_usage_image import DEEPSEEK_USAGE, KIMI_USAGE
+from test.test_usage_image import DEEPSEEK_USAGE, GPT_USAGE
 
 
 class _FakeResponse:
@@ -29,7 +30,7 @@ class _FakeResponse:
 
 def _usage_png():
     return usage_image.render_usage_image(
-        KIMI_USAGE,
+        GPT_USAGE,
         DEEPSEEK_USAGE,
         updated_at=datetime(
             2026,
@@ -274,6 +275,33 @@ class PushUsageTests(unittest.TestCase):
             push_usage.resolve_page_id("rotate", "2")
         with self.assertRaisesRegex(ValueError, "fixed to page 3"):
             push_usage.resolve_page_id("agy", "1")
+
+    def test_dry_run_passes_gpt_provider_and_management_key_file(self):
+        png = _usage_png()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "push_usage.generate_usage_image",
+                return_value=(png, usage_image.UsageCollection(gpt=GPT_USAGE)),
+            ) as mock_generate,
+            patch("push_usage.push_image_with_retry") as mock_push,
+            redirect_stdout(io.StringIO()),
+        ):
+            output = Path(directory) / "output.png"
+            status = push_usage.main([
+                "--provider", "gpt",
+                "--cpa-mgmt-key-file", "test-key-file",
+                "--design", "big",
+                "--output", str(output),
+                "--dry-run",
+            ])
+            self.assertEqual(output.read_bytes(), png)
+
+        self.assertEqual(status, 0)
+        mock_generate.assert_called_once_with(
+            "gpt", timeout=15, cpa_mgmt_key_file="test-key-file", design="big"
+        )
+        mock_push.assert_not_called()
 
 
 if __name__ == "__main__":

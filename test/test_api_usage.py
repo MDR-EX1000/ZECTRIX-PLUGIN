@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 
 import api_usage
@@ -55,34 +56,165 @@ class CompactTokensTests(unittest.TestCase):
                 self.assertEqual(api_usage._compact_tokens(tokens), expected)
 
 
-class KimiUsageTests(unittest.TestCase):
-    def test_maps_intermediate_level_to_allegretto(self):
+class GptUsageTests(unittest.TestCase):
+    def test_maps_live_cpa_quota_and_uses_key_override(self):
         payload = {
-            "limits": [
-                {
-                    "window": {"duration": 5, "timeUnit": "HOUR"},
-                    "detail": {"limit": 100, "used": 15},
-                }
-            ],
-            "usage": {"limit": 1000, "remaining": 825},
-            "user": {
-                "membership": {
-                    "level": "LEVEL_INTERMEDIATE",
-                }
-            },
+            "quota": {
+                "plan_type": "plus",
+                "primary_5h_left_pct": 73,
+                "primary_5h_used_pct": 27,
+                "primary_reset_cst": "12-15 17:29",
+                "primary_countdown": "3小时4分后重置",
+                "secondary_7d_left_pct": "94.5",
+                "secondary_7d_used_pct": "5.5",
+                "secondary_reset_cst": "12-22 00:21",
+                "secondary_countdown": "6天9小时56分后重置",
+            }
         }
 
-        with patch(
-            "api_usage.urlopen",
-            return_value=_FakeResponse(payload),
+        with (
+            patch.dict(os.environ, {"CPA_MGMT_KEY": "environment-key"}),
+            patch("api_usage.build_opener") as mocked_opener,
         ):
-            result = api_usage.usage_kimi(api_key="kimi-key")
+            open_request = mocked_opener.return_value.open
+            open_request.return_value = _FakeResponse(payload)
+            result = api_usage.usage_gpt(api_key="explicit-key", timeout=4)
 
-        self.assertEqual(result["user_level"], "Allegretto")
-        self.assertEqual(result["5h"]["remaining_percent"], 85.0)
-        self.assertEqual(result["5h"]["used_percent"], 15.0)
-        self.assertEqual(result["week"]["remaining_percent"], 82.5)
-        self.assertEqual(result["week"]["used_percent"], 17.5)
+        request = open_request.call_args.args[0]
+        self.assertEqual(request.full_url, api_usage.CPA_QUOTA_URL)
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.get_header("Authorization"), "Bearer explicit-key")
+        self.assertEqual(open_request.call_args.kwargs, {"timeout": 4})
+        self.assertEqual(
+            result,
+            {
+                "5h": {
+                    "remaining_percent": 73.0,
+                    "used_percent": 27.0,
+                    "reset_time": "12-15 17:29",
+                    "reset_in": "3h4m",
+                },
+                "week": {
+                    "remaining_percent": 94.5,
+                    "used_percent": 5.5,
+                    "reset_time": "12-22 00:21",
+                    "reset_in": "6d9h",
+                },
+                "user_level": "PLUS",
+            },
+        )
+
+    def test_defaults_to_plus_and_handles_missing_reset_metadata(self):
+        payload = {
+            "quota": {
+                "primary_5h_used_pct": 0,
+                "primary_5h_left_pct": 100,
+                "secondary_7d_used_pct": 0,
+                "secondary_7d_left_pct": 100,
+                "secondary_countdown": "已重置",
+            }
+        }
+        with patch("api_usage.build_opener") as mocked_opener:
+            mocked_opener.return_value.open.return_value = _FakeResponse(payload)
+            result = api_usage.usage_gpt(api_key="test-key")
+
+        self.assertEqual(result["user_level"], "PLUS")
+        self.assertIsNone(result["5h"]["reset_in"])
+        self.assertEqual(result["week"]["reset_in"], "now")
+
+    def test_compacts_countdowns_for_eink(self):
+        for value, expected in (
+            ("3小时后重置", "3h"),
+            ("45分后重置", "45m"),
+            ("1天2小时0分后重置", "1d2h"),
+            ("0分后重置", "now"),
+            ("无法获取", None),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(api_usage._compact_countdown(value), expected)
+
+    def test_requires_cpa_key(self):
+        with patch.dict(os.environ, {"CPA_MGMT_KEY": ""}):
+            with self.assertRaisesRegex(api_usage.GptUsageError, "CPA_MGMT_KEY"):
+                api_usage.usage_gpt()
+
+    def test_handles_http_error_and_uses_environment_key(self):
+        with (
+            patch.dict(os.environ, {"CPA_MGMT_KEY": "environment-key"}),
+            patch("api_usage.build_opener") as mocked_opener,
+        ):
+            open_request = mocked_opener.return_value.open
+            open_request.side_effect = HTTPError(
+                api_usage.CPA_QUOTA_URL, 401, "Unauthorized", None, None
+            )
+            with self.assertRaisesRegex(api_usage.GptUsageError, "HTTP 401"):
+                api_usage.usage_gpt()
+
+        request = open_request.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer environment-key")
+
+    def test_fails_gracefully_on_missing_quota_fields(self):
+        with patch("api_usage.build_opener") as mocked_opener:
+            mocked_opener.return_value.open.return_value = _FakeResponse({"quota": {}})
+            with self.assertRaisesRegex(api_usage.GptUsageError, "primary_5h_left_pct"):
+                api_usage.usage_gpt(api_key="test-key")
+
+    def test_reads_today_totals_and_preserves_safe_per_key_labels(self):
+        payload = {
+            "totals": {
+                "today": {"total_cost_usd": 2.003, "cache_hit_rate_pct": 94.81},
+                "all_time": {"total_cost_usd": 99, "cache_hit_rate_pct": 7.0},
+            },
+            "by_key": {
+                "today": [
+                    {"label": "Workspace", "total_cost_usd": 2},
+                    {
+                        "label": "sk-replaced",
+                        "api_key_masked": "sk-example...AB12",
+                        "total_cost_usd": 0.003,
+                    },
+                ]
+            },
+        }
+        with patch("api_usage.build_opener") as mocked_opener:
+            open_request = mocked_opener.return_value.open
+            open_request.return_value = _FakeResponse(payload)
+            result = api_usage.usage_gpt_metrics(api_key="test-key")
+
+        self.assertEqual(open_request.call_args.args[0].full_url, api_usage.CPA_BY_KEY_URL)
+        self.assertEqual(result, {
+            "cost_usd": 2.003,
+            "cache_hit_percent": 94.81,
+            "keys": [
+                {"label": "Workspace", "cost_usd": 2.0},
+                {"label": "KEY …AB12", "cost_usd": 0.003},
+            ],
+        })
+
+    def test_custom_aliases_follow_key_identity_when_cost_order_changes(self):
+        masked_a = "sk-example...A123"
+        masked_b = "sk-example...B456"
+        rows = [
+            {"api_key_masked": masked_b, "label": "API label", "total_cost_usd": 5},
+            {"api_key_masked": masked_a, "label": "API label", "total_cost_usd": 1},
+        ]
+        payload = {"totals": {"today": {}}, "by_key": {"today": rows}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cpa_key_labels.json"
+            path.write_text(
+                json.dumps({masked_a: "workspace-a", masked_b: "workspace-b"}),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, {"CPA_KEY_LABELS_FILE": str(path)}),
+                patch("api_usage._cpa_payload", return_value=payload),
+            ):
+                result = api_usage.usage_gpt_metrics(api_key="test-key")
+
+        self.assertEqual(result["keys"], [
+            {"label": "workspace-b", "cost_usd": 5.0},
+            {"label": "workspace-a", "cost_usd": 1.0},
+        ])
 
 
 class DeepSeekUsageTests(unittest.TestCase):

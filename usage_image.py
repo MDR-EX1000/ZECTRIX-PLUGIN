@@ -1,4 +1,4 @@
-"""Render Kimi and DeepSeek usage as a 400x300 1-bit dashboard."""
+"""Render GPT and DeepSeek usage as a 400x300 1-bit dashboard."""
 
 from __future__ import annotations
 
@@ -19,10 +19,11 @@ from PIL import Image, ImageDraw, ImageFont
 from api_usage import (
     AgyUsageError,
     DeepSeekUsageError,
-    KimiUsageError,
+    GptUsageError,
     usage_agy,
     usage_deepseek,
-    usage_kimi,
+    usage_gpt,
+    usage_gpt_metrics,
 )
 
 
@@ -35,7 +36,7 @@ _LOGICAL_HEIGHT = IMAGE_HEIGHT // _LAYOUT_SCALE
 _BANNER_HEIGHT = 32
 _SLOGAN_SIZE = 13
 _SLOGAN_MINIMUM_SIZE = 11
-_KIMI_PROGRESS_TOP = 78
+_GPT_PROGRESS_TOP = 78
 _SECTION_DIVIDER_Y = 158
 _DEEPSEEK_TOP = 178
 _DEEPSEEK_METRIC_TOP = 202
@@ -54,18 +55,22 @@ _V2_GAUGE_RADIUS = 48
 _V2_GAUGE_ARC_WIDTH = 9
 _V3_HEADER_MIDDLE = 16
 _V3_HEADER_RULE_Y = 34
-_V3_KIMI_LABEL_TOP = 42
-_V3_KIMI_NUMBER_BASELINE = 160
-_V3_KIMI_BAR_LEFT = 14
-_V3_KIMI_BAR_RIGHT = 222
-_V3_KIMI_BAR_TOP = 174
-_V3_KIMI_BAR_BOTTOM = 184
-_V3_KIMI_CAPTION_TOP = 192
+_V3_GPT_LABEL_TOP = 42
+_V3_GPT_NUMBER_BASELINE = 160
+_V3_GPT_BAR_LEFT = 14
+_V3_GPT_BAR_RIGHT = 222
+_V3_GPT_BAR_TOP = 174
+_V3_GPT_BAR_BOTTOM = 184
+_V3_GPT_CAPTION_TOP = 192
+_V3_GPT_LOGO_MIDDLE = 176
+_V3_GPT_LOGO_SIZE = 26
 _V3_DIVIDER_X = 237
 _V3_DIVIDER_TOP = 45
 _V3_DIVIDER_BOTTOM = 200
 _V3_RIGHT_COLUMN_X = 250
-_V3_DEEPSEEK_BAND_TOP = 205
+_V3_METRICS_BAND_TOP = 205
+_V3_KEYS_PER_VIEW = 4
+_V3_KEY_VIEW_SECONDS = 15 * 60
 _V3_DEEPSEEK_TITLE_TOP = 212
 _V3_DEEPSEEK_LABEL_TOP = 236
 _V3_DEEPSEEK_VALUE_TOP = 250
@@ -85,10 +90,10 @@ _CHIP_RADIUS = 3
 _ONE_DECIMAL = Decimal("0.1")
 _WHOLE_NUMBER = Decimal("1")
 _DISPLAY_TIMEZONE = timezone(timedelta(hours=8))
-KIMI_API_KEY_FILE = "~/.config/zectrix/kimi_api_key"
+CPA_MGMT_KEY_FILE = "~/.config/zectrix/cpa_mgmt_key"
 _FONT_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 _LOGO_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "logos"
-_V3_KIMI_LOGO_FILE = _LOGO_ASSET_DIR / "kimi.png"
+_V3_GPT_LOGO_FILE = _LOGO_ASSET_DIR / "gpt.png"
 _V3_DEEPSEEK_LOGO_FILE = _LOGO_ASSET_DIR / "deepseek.png"
 _AGY_GEMINI_LOGO_FILE = _LOGO_ASSET_DIR / "gemini.png"
 _AGY_CLAUDE_LOGO_FILE = _LOGO_ASSET_DIR / "claude.png"
@@ -174,13 +179,14 @@ class UsageImageError(RuntimeError):
 class RenderContext:
     """Immutable input passed to a registered visual design."""
 
-    kimi: Mapping[str, Any] | None
+    gpt: Mapping[str, Any] | None
     deepseek: Mapping[str, Any] | None
     updated_at: datetime
     slogan: str
     width: int = IMAGE_WIDTH
     height: int = IMAGE_HEIGHT
     agy: Mapping[str, Any] | None = None
+    gpt_metrics: Mapping[str, Any] | None = None
 
 
 class UsageDesign(Protocol):
@@ -312,15 +318,17 @@ def resolve_design_name(
 class UsageCollection:
     """Usage values collected from the provider-specific helpers."""
 
-    kimi: dict[str, Any] | None = None
+    gpt: dict[str, Any] | None = None
     deepseek: dict[str, Any] | None = None
     agy: dict[str, Any] | None = None
     errors: dict[str, str] = field(default_factory=dict)
+    gpt_metrics: dict[str, Any] | None = None
 
     @property
     def has_data(self) -> bool:
         return (
-            self.kimi is not None
+            self.gpt is not None
+            or self.gpt_metrics is not None
             or self.deepseek is not None
             or self.agy is not None
         )
@@ -343,30 +351,37 @@ def collect_usage(
     provider: str = "both",
     *,
     timeout: float = 10.0,
-    kimi_api_key: str | None = None,
-    kimi_api_key_file: str | Path = KIMI_API_KEY_FILE,
+    gpt_api_key: str | None = None,
+    cpa_mgmt_key_file: str | Path = CPA_MGMT_KEY_FILE,
+    include_gpt_metrics: bool = False,
     deepseek_dashboard_token: str | None = None,
     agy_bin: str | None = None,
 ) -> UsageCollection:
     """Collect current usage while allowing one provider to fail."""
 
-    if provider not in {"both", "kimi", "deepseek", "agy"}:
+    if provider not in {"both", "gpt", "deepseek", "agy"}:
         raise ValueError(
-            "provider must be one of: both, kimi, deepseek, agy"
+            "provider must be one of: both, gpt, deepseek, agy"
         )
     if timeout <= 0:
         raise ValueError("timeout must be greater than zero")
 
     result = UsageCollection()
 
-    if provider in {"both", "kimi"}:
-        key = kimi_api_key or os.getenv("KIMI_API_KEY")
+    if provider in {"both", "gpt"}:
+        key = (gpt_api_key or os.getenv("CPA_MGMT_KEY", "")).strip()
         if not key:
-            key = _read_optional_secret_file(kimi_api_key_file)
+            key = _read_optional_secret_file(cpa_mgmt_key_file)
         try:
-            result.kimi = usage_kimi(api_key=key, timeout=timeout)
-        except (KimiUsageError, ValueError) as exc:
-            result.errors["kimi"] = str(exc)
+            result.gpt = usage_gpt(api_key=key, timeout=timeout)
+        except (GptUsageError, ValueError) as exc:
+            result.errors["gpt"] = str(exc)
+
+        if include_gpt_metrics and (key or result.gpt is not None):
+            try:
+                result.gpt_metrics = usage_gpt_metrics(api_key=key, timeout=timeout)
+            except (GptUsageError, ValueError) as exc:
+                result.errors["gpt_metrics"] = str(exc)
 
     if provider in {"both", "deepseek"}:
         try:
@@ -848,14 +863,14 @@ def _draw_progress(
     )
 
 
-def _draw_kimi(
+def _draw_gpt(
     draw: ImageDraw.ImageDraw,
     usage: Mapping[str, Any] | None,
 ) -> None:
     _draw_text(
         draw,
         (14, 54),
-        "KIMI",
+        "GPT",
         size=14,
         weight="black",
     )
@@ -875,9 +890,9 @@ def _draw_kimi(
     plan_text = (
         str(plan).strip().upper()
         if isinstance(plan, str) and plan.strip()
-        else "ALLEGRETTO"
+        else "PLUS"
     )
-    title_width = draw.text_width("KIMI", 14, "black")
+    title_width = draw.text_width("GPT", 14, "black")
     _draw_chip(
         draw,
         text=plan_text,
@@ -898,7 +913,7 @@ def _draw_kimi(
         draw,
         left=14,
         right=190,
-        top=_KIMI_PROGRESS_TOP,
+        top=_GPT_PROGRESS_TOP,
         label="5 HOUR",
         percent=_remaining_quota_percent(usage, "5h"),
         reset_in=_nested(usage, "5h", "reset_in"),
@@ -907,7 +922,7 @@ def _draw_kimi(
         draw,
         left=210,
         right=386,
-        top=_KIMI_PROGRESS_TOP,
+        top=_GPT_PROGRESS_TOP,
         label="WEEK",
         percent=_remaining_quota_percent(usage, "week"),
         reset_in=_nested(usage, "week", "reset_in"),
@@ -1197,24 +1212,24 @@ def _draw_v2_gauge(
 
 def _draw_v2_header(
     draw: _Canvas,
-    kimi_usage: Mapping[str, Any] | None,
+    gpt_usage: Mapping[str, Any] | None,
 ) -> None:
     row_middle = 20
     x = float(_V2_MARGIN)
     draw.cap_centered_text(
         (x, row_middle),
-        "KIMI",
+        "GPT",
         size=13,
         weight="black",
         anchor="lm",
     )
-    x += draw.text_width("KIMI", 13, "black") + 8
-    if isinstance(kimi_usage, Mapping):
-        plan = kimi_usage.get("user_level")
+    x += draw.text_width("GPT", 13, "black") + 8
+    if isinstance(gpt_usage, Mapping):
+        plan = gpt_usage.get("user_level")
         plan_text = (
             str(plan).strip().upper()
             if isinstance(plan, str) and plan.strip()
-            else "ALLEGRETTO"
+            else "PLUS"
         )
         _draw_v2_chip(
             draw,
@@ -1237,7 +1252,7 @@ def _draw_v2_header(
     )
 
 
-def _draw_v2_kimi(
+def _draw_v2_gpt(
     draw: _Canvas,
     usage: Mapping[str, Any] | None,
 ) -> None:
@@ -1415,8 +1430,8 @@ def _render_ring_gauge(context: RenderContext) -> bytes:
     """Render the worktree's ring-gauge design as version 2."""
 
     draw = _Canvas(context.width, context.height)
-    _draw_v2_header(draw, context.kimi)
-    _draw_v2_kimi(draw, context.kimi)
+    _draw_v2_header(draw, context.gpt)
+    _draw_v2_gpt(draw, context.gpt)
     _draw_v2_banner(draw, context.updated_at, context.slogan)
     _draw_v2_deepseek(draw, context.deepseek)
 
@@ -1706,19 +1721,29 @@ def _draw_v3_credit(
     draw: _Canvas,
     *,
     deepseek_logo: Image.Image | None,
-    kimi_logo: Image.Image | None,
+    gpt_logo: Image.Image | None,
 ) -> None:
-    """Draw an Android-style provider lockup in the 5 HOUR column gap."""
+    """Place the GPT mark or a provider lockup below the 5 HOUR quota."""
 
-    if deepseek_logo is None and kimi_logo is None:
+    if deepseek_logo is None and gpt_logo is None:
         return
+    if gpt_logo is not None and deepseek_logo is None:
+        _paste_v3_logo(
+            draw,
+            gpt_logo,
+            x=(_V3_RIGHT_COLUMN_X + _V2_CONTENT_RIGHT - _V3_GPT_LOGO_SIZE) / 2,
+            middle=_V3_GPT_LOGO_MIDDLE,
+            size=_V3_GPT_LOGO_SIZE,
+        )
+        return
+
     caption = "Powered by"
     caption_size = _V3_CREDIT_TEXT_SIZE
     logo_size = _V3_CREDIT_LOGO_SIZE
     middle = _V3_CREDIT_MIDDLE
     logo_items: list[tuple[Image.Image, float]] = []
-    if kimi_logo is not None:
-        logo_items.append((kimi_logo, logo_size))
+    if gpt_logo is not None:
+        logo_items.append((gpt_logo, logo_size))
     if deepseek_logo is not None:
         logo_items.append((deepseek_logo, logo_size + 4))
 
@@ -1798,20 +1823,20 @@ def _draw_v3_light_chip(
     )
 
 
-def _draw_v3_kimi(
+def _draw_v3_gpt(
     draw: _Canvas,
     usage: Mapping[str, Any] | None,
     *,
     deepseek_logo: Image.Image | None = None,
-    kimi_logo: Image.Image | None = None,
+    gpt_logo: Image.Image | None = None,
 ) -> None:
-    label_left = "KIMI"
+    label_left = "GPT"
     label_right = "WEEK"
     gap = 6
     dot_size = 2
     _draw_text(
         draw,
-        (14, _V3_KIMI_LABEL_TOP),
+        (14, _V3_GPT_LABEL_TOP),
         label_left,
         size=12,
         weight="bold",
@@ -1820,7 +1845,7 @@ def _draw_v3_kimi(
     label_middle = _v3_cap_middle(
         draw,
         label_left,
-        top=_V3_KIMI_LABEL_TOP,
+        top=_V3_GPT_LABEL_TOP,
         size=12,
         weight="bold",
     )
@@ -1835,14 +1860,14 @@ def _draw_v3_kimi(
     )
     _draw_text(
         draw,
-        (dot_x + dot_size + gap, _V3_KIMI_LABEL_TOP),
+        (dot_x + dot_size + gap, _V3_GPT_LABEL_TOP),
         label_right,
         size=12,
         weight="bold",
     )
     _draw_text(
         draw,
-        (_V3_RIGHT_COLUMN_X, _V3_KIMI_LABEL_TOP),
+        (_V3_RIGHT_COLUMN_X, _V3_GPT_LABEL_TOP),
         "5 HOUR",
         size=12,
         weight="bold",
@@ -1865,13 +1890,13 @@ def _draw_v3_kimi(
         )
         return
 
-    # Plan chip anchors the top-right corner of the Kimi block, cap-aligned
+    # Plan chip anchors the top-right corner of the GPT block, cap-aligned
     # with the section labels.
     plan = usage.get("user_level")
     plan_text = (
         str(plan).strip().upper()
         if isinstance(plan, str) and plan.strip()
-        else "ALLEGRETTO"
+        else "PLUS"
     )
     _draw_v2_chip(
         draw,
@@ -1896,7 +1921,7 @@ def _draw_v3_kimi(
         _draw_fitted_number_with_unit(
             draw,
             x=10,
-            baseline=_V3_KIMI_NUMBER_BASELINE,
+            baseline=_V3_GPT_NUMBER_BASELINE,
             number_text=_whole_number(week_percent),
             max_width=215,
             number_size=115,
@@ -1905,10 +1930,10 @@ def _draw_v3_kimi(
         )
 
     draw.outline_rect(
-        _s(_V3_KIMI_BAR_LEFT),
-        _s(_V3_KIMI_BAR_TOP),
-        _s(_V3_KIMI_BAR_RIGHT),
-        _s(_V3_KIMI_BAR_BOTTOM),
+        _s(_V3_GPT_BAR_LEFT),
+        _s(_V3_GPT_BAR_TOP),
+        _s(_V3_GPT_BAR_RIGHT),
+        _s(_V3_GPT_BAR_BOTTOM),
         outline=0,
         width=_s(2),
     )
@@ -1916,19 +1941,19 @@ def _draw_v3_kimi(
         bounded = max(Decimal("0"), min(Decimal("100"), week_percent))
         fill_width = round(
             float(bounded / Decimal("100"))
-            * (_V3_KIMI_BAR_RIGHT - _V3_KIMI_BAR_LEFT)
+            * (_V3_GPT_BAR_RIGHT - _V3_GPT_BAR_LEFT)
         )
         if fill_width > 0:
             draw.fill_rect(
-                _s(_V3_KIMI_BAR_LEFT),
-                _s(_V3_KIMI_BAR_TOP),
-                _s(_V3_KIMI_BAR_LEFT + fill_width),
-                _s(_V3_KIMI_BAR_BOTTOM),
+                _s(_V3_GPT_BAR_LEFT),
+                _s(_V3_GPT_BAR_TOP),
+                _s(_V3_GPT_BAR_LEFT + fill_width),
+                _s(_V3_GPT_BAR_BOTTOM),
                 fill=0,
             )
     _draw_text(
         draw,
-        (14, _V3_KIMI_CAPTION_TOP),
+        (14, _V3_GPT_CAPTION_TOP),
         f"RESET {_v3_reset_text(_nested(usage, 'week', 'reset_in'))}",
         size=11,
         weight="bold",
@@ -1938,7 +1963,7 @@ def _draw_v3_kimi(
     if five_hour_percent is None:
         _draw_text(
             draw,
-            (_V3_RIGHT_COLUMN_X, 77),
+            (_V3_RIGHT_COLUMN_X, 93),
             "N/A",
             size=24,
             weight="black",
@@ -1947,17 +1972,25 @@ def _draw_v3_kimi(
         _draw_fitted_number_with_unit(
             draw,
             x=_V3_RIGHT_COLUMN_X,
-            baseline=100,
+            baseline=119,
             number_text=_whole_number(five_hour_percent),
             max_width=136,
-            number_size=30,
-            minimum_number_size=26,
-            unit_size=12,
+            number_size=56,
+            minimum_number_size=32,
+            unit_size=16,
             weight="black",
         )
+    _draw_bar_box(
+        draw,
+        left=_V3_RIGHT_COLUMN_X,
+        top=129,
+        right=386,
+        bottom=139,
+        percent=five_hour_percent,
+    )
     _draw_text(
         draw,
-        (_V3_RIGHT_COLUMN_X, 112),
+        (_V3_RIGHT_COLUMN_X, 145),
         "RESET "
         f"{_v3_reset_text(_nested(usage, '5h', 'reset_in'))}",
         size=11,
@@ -1966,7 +1999,7 @@ def _draw_v3_kimi(
     _draw_v3_credit(
         draw,
         deepseek_logo=deepseek_logo,
-        kimi_logo=kimi_logo,
+        gpt_logo=gpt_logo,
     )
 
 
@@ -2012,7 +2045,7 @@ def _draw_v3_deepseek(
 ) -> None:
     draw.fill_rect(
         0,
-        _s(_V3_DEEPSEEK_BAND_TOP),
+        _s(_V3_METRICS_BAND_TOP),
         _s(_LOGICAL_WIDTH),
         _s(_LOGICAL_HEIGHT),
         fill=0,
@@ -2105,18 +2138,104 @@ def _draw_v3_deepseek(
         )
 
 
+def _usd_estimate(value: Any) -> str:
+    amount = _number(value)
+    if amount is None or not amount.is_finite():
+        return "N/A"
+    if 0 < amount < Decimal("0.01"):
+        return "<$0.01"
+    return f"${amount:,.2f}"
+
+
+def _draw_v3_cpa_metrics(
+    draw: _Canvas,
+    metrics: Mapping[str, Any] | None,
+    updated_at: datetime,
+) -> None:
+    draw.fill_rect(
+        0, _s(_V3_METRICS_BAND_TOP), _s(_LOGICAL_WIDTH), _s(_LOGICAL_HEIGHT), fill=0
+    )
+    draw.line((_s(_V3_DIVIDER_X), _s(216), _s(_V3_DIVIDER_X), _s(288)), fill=255)
+    draw.cap_centered_text((14, 220), "CPA TODAY", size=11, weight="black", fill=255)
+    draw.cap_centered_text(
+        (222, 220), "USD EST.", size=9, weight="bold", fill=255, anchor="rm"
+    )
+
+    data = metrics or {}
+    for x, label, value in (
+        (14, "TOTAL SPEND", _usd_estimate(data.get("cost_usd"))),
+        (126, "CACHE HIT", _one_decimal(data.get("cache_hit_percent"), "%")),
+    ):
+        _fit_cap_centered_text(
+            draw, (x, 249), value, max_width=100, size=26, minimum_size=12,
+            weight="black", fill=255,
+        )
+        draw.cap_centered_text((x, 274), label, size=10, weight="bold", fill=255)
+
+    left = _V3_RIGHT_COLUMN_X
+    right = _V2_CONTENT_RIGHT
+    draw.cap_centered_text((left, 220), "BY KEY", size=11, weight="black", fill=255)
+    keys = data.get("keys") or []
+    views = max(1, (len(keys) + _V3_KEYS_PER_VIEW - 1) // _V3_KEYS_PER_VIEW)
+    view = int(updated_at.timestamp() // _V3_KEY_VIEW_SECONDS) % views
+    if views > 1:
+        draw.cap_centered_text(
+            (right, 220), f"{view + 1}/{views}",
+            size=9, weight="bold", fill=255, anchor="rm",
+        )
+
+    start = view * _V3_KEYS_PER_VIEW
+    visible = keys[start : start + _V3_KEYS_PER_VIEW]
+    if not visible:
+        draw.cap_centered_text(
+            (left, 261), "USAGE UNAVAILABLE" if metrics is None else "NO KEY USAGE",
+            size=10, weight="bold", fill=255,
+        )
+        return
+
+    row_spacing = 20 if len(visible) <= 2 else 16
+    first_row = 261 - row_spacing * (len(visible) - 1) / 2
+    for index, key in enumerate(visible):
+        y = first_row + index * row_spacing
+        amount = _usd_estimate(key.get("cost_usd"))
+        label = str(key["label"])
+        amount_width = min(64, draw.text_width(amount, 13, "black"))
+        label_width = right - left - amount_width - 9
+        if draw.text_width(label, 12, "bold") > label_width:
+            while label and draw.text_width(label + "…", 12, "bold") > label_width:
+                label = label[:-1]
+            label += "…"
+        draw.cap_centered_text((left, y), label, size=12, weight="bold", fill=255)
+        _fit_cap_centered_text(
+            draw, (right, y), amount, max_width=64, size=13, minimum_size=9,
+            weight="black", fill=255, anchor="rm",
+        )
+
+
 def _render_big(context: RenderContext) -> bytes:
-    """Render version 3 with one dominant quota and a black metrics band."""
+    """Render the GPT quotas and CPA daily usage, with a DeepSeek-only fallback."""
 
     draw = _Canvas(context.width, context.height)
     _draw_v3_header(draw, context.updated_at, context.slogan)
-    _draw_v3_kimi(
-        draw,
-        context.kimi,
-        deepseek_logo=_load_v3_logo(_V3_DEEPSEEK_LOGO_FILE, silhouette=True),
-        kimi_logo=_load_v3_logo(_V3_KIMI_LOGO_FILE),
+    deepseek_only = (
+        context.gpt is None
+        and context.gpt_metrics is None
+        and context.deepseek is not None
     )
-    _draw_v3_deepseek(draw, context.deepseek)
+    _draw_v3_gpt(
+        draw,
+        context.gpt,
+        deepseek_logo=(
+            _load_v3_logo(_V3_DEEPSEEK_LOGO_FILE, silhouette=True)
+            if deepseek_only
+            else None
+        ),
+        gpt_logo=_load_v3_logo(_V3_GPT_LOGO_FILE),
+    )
+    if deepseek_only:
+        _draw_v3_deepseek(draw, context.deepseek)
+    else:
+        _draw_v3_cpa_metrics(draw, context.gpt_metrics, context.updated_at)
 
     flattened = draw.finalize()
     output = io.BytesIO()
@@ -2166,7 +2285,7 @@ def _render_daily_grid(context: RenderContext) -> bytes:
         fill=0,
         width=_s(2),
     )
-    _draw_kimi(draw, context.kimi)
+    _draw_gpt(draw, context.gpt)
     _draw_deepseek(draw, context.deepseek)
 
     flattened = draw.finalize()
@@ -2580,7 +2699,7 @@ def _render_agy(context: RenderContext) -> bytes:
 register_design(
     "daily-grid",
     _render_daily_grid,
-    description="Current banner, Kimi quota, and DeepSeek metrics layout",
+    description="Current banner, GPT quota, and DeepSeek metrics layout",
 )
 register_design(
     "ring-gauge",
@@ -2590,7 +2709,7 @@ register_design(
 register_design(
     "big",
     _render_big,
-    description="Version 3 dominant weekly quota with a black metrics band",
+    description="GPT quotas, daily CPA spend by key, and overall cache hit rate",
     auto_rotate=False,
 )
 register_design(
@@ -2602,10 +2721,11 @@ register_design(
 
 
 def render_usage_image(
-    kimi_usage: Mapping[str, Any] | None,
+    gpt_usage: Mapping[str, Any] | None,
     deepseek_usage: Mapping[str, Any] | None,
     *,
     agy_usage: Mapping[str, Any] | None = None,
+    gpt_metrics: Mapping[str, Any] | None = None,
     updated_at: datetime | None = None,
     design: str = "rotate",
 ) -> bytes:
@@ -2622,9 +2742,10 @@ def render_usage_image(
     selected_name = resolve_design_name(design, current)
     selected = _DESIGNS[selected_name]
     context = RenderContext(
-        kimi=kimi_usage,
+        gpt=gpt_usage,
         deepseek=deepseek_usage,
         agy=agy_usage,
+        gpt_metrics=gpt_metrics,
         updated_at=current,
         slogan=daily_slogan(current),
     )
@@ -2635,8 +2756,8 @@ def generate_usage_image(
     provider: str = "both",
     *,
     timeout: float = 10.0,
-    kimi_api_key: str | None = None,
-    kimi_api_key_file: str | Path = KIMI_API_KEY_FILE,
+    gpt_api_key: str | None = None,
+    cpa_mgmt_key_file: str | Path = CPA_MGMT_KEY_FILE,
     deepseek_dashboard_token: str | None = None,
     agy_bin: str | None = None,
     updated_at: datetime | None = None,
@@ -2655,8 +2776,9 @@ def generate_usage_image(
     collection = collect_usage(
         effective_provider,
         timeout=timeout,
-        kimi_api_key=kimi_api_key,
-        kimi_api_key_file=kimi_api_key_file,
+        gpt_api_key=gpt_api_key,
+        cpa_mgmt_key_file=cpa_mgmt_key_file,
+        include_gpt_metrics=resolved_design == "big",
         deepseek_dashboard_token=deepseek_dashboard_token,
         agy_bin=agy_bin,
     )
@@ -2670,9 +2792,10 @@ def generate_usage_image(
         )
 
     image = render_usage_image(
-        collection.kimi,
+        collection.gpt,
         collection.deepseek,
         agy_usage=collection.agy,
+        gpt_metrics=collection.gpt_metrics,
         updated_at=updated_at,
         design=design,
     )
@@ -2681,7 +2804,7 @@ def generate_usage_image(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Render Kimi, DeepSeek, or AGY usage as a 400x300 PNG.",
+        description="Render GPT, DeepSeek, or AGY usage as a 400x300 PNG.",
     )
     parser.add_argument(
         "--design",
@@ -2704,7 +2827,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--provider",
-        choices=("both", "kimi", "deepseek", "agy"),
+        choices=("both", "gpt", "deepseek", "agy"),
         default="both",
         help="Usage provider to query (default: both)",
     )
@@ -2715,12 +2838,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Per-request timeout in seconds (default: 10)",
     )
     parser.add_argument(
-        "--kimi-api-key-file",
+        "--cpa-mgmt-key-file",
         default=os.getenv(
-            "KIMI_API_KEY_FILE",
-            KIMI_API_KEY_FILE,
+            "CPA_MGMT_KEY_FILE",
+            CPA_MGMT_KEY_FILE,
         ),
-        help="Fallback Kimi API key file",
+        help="Fallback CPA management key file",
     )
     return parser
 
@@ -2736,7 +2859,7 @@ def main(argv: list[str] | None = None) -> int:
         image, collection = generate_usage_image(
             args.provider,
             timeout=args.timeout,
-            kimi_api_key_file=args.kimi_api_key_file,
+            cpa_mgmt_key_file=args.cpa_mgmt_key_file,
             design=args.design,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
