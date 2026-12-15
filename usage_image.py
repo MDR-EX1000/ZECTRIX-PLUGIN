@@ -62,8 +62,7 @@ _V3_GPT_BAR_RIGHT = 222
 _V3_GPT_BAR_TOP = 174
 _V3_GPT_BAR_BOTTOM = 184
 _V3_GPT_CAPTION_TOP = 192
-_V3_GPT_LOGO_MIDDLE = 176
-_V3_GPT_LOGO_SIZE = 26
+_V3_GPT_LOGO_SIZE = 20
 _V3_DIVIDER_X = 237
 _V3_DIVIDER_TOP = 45
 _V3_DIVIDER_BOTTOM = 200
@@ -1723,17 +1722,28 @@ def _draw_v3_credit(
     deepseek_logo: Image.Image | None,
     gpt_logo: Image.Image | None,
 ) -> None:
-    """Place the GPT mark or a provider lockup below the 5 HOUR quota."""
+    """Place the provider branding below the 5 HOUR quota."""
 
     if deepseek_logo is None and gpt_logo is None:
         return
     if gpt_logo is not None and deepseek_logo is None:
+        caption = "ChatGPT"
+        size, gap = 13, 6
+        width = _V3_GPT_LOGO_SIZE + gap + draw.text_width(caption, size, "bold")
+        x = (_V3_RIGHT_COLUMN_X + _V2_CONTENT_RIGHT - width) / 2
+        middle = (_V3_GPT_BAR_TOP + _V3_GPT_BAR_BOTTOM) / 2
         _paste_v3_logo(
             draw,
             gpt_logo,
-            x=(_V3_RIGHT_COLUMN_X + _V2_CONTENT_RIGHT - _V3_GPT_LOGO_SIZE) / 2,
-            middle=_V3_GPT_LOGO_MIDDLE,
+            x=x,
+            middle=middle,
             size=_V3_GPT_LOGO_SIZE,
+        )
+        draw.cap_centered_text(
+            (x + _V3_GPT_LOGO_SIZE + gap, middle),
+            caption,
+            size=size,
+            weight="bold",
         )
         return
 
