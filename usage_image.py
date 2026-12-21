@@ -1964,11 +1964,8 @@ def _draw_v3_cpa_metrics(
     if cache_hit is not None and not cache_hit.is_finite():
         cache_hit = None
     for label_y, value_y, label, value in (
-        (209, 229, "CYCLE TOKENS", token_display),
-        (
-            detail_center_y - key_row_step / 2, detail_center_y + key_row_step / 2,
-            "CACHE HIT", _one_decimal(cache_hit, "%"),
-        ),
+        (215, 233, "CYCLE TOKENS", token_display),
+        (258, 277, "CACHE HIT", _one_decimal(cache_hit, "%")),
     ):
         draw.cap_centered_text(
             (metric_left, label_y), label, size=10, weight="bold", fill=255,
