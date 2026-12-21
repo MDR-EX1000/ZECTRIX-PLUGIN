@@ -20,6 +20,7 @@ from api_usage import (
     AgyUsageError,
     DeepSeekUsageError,
     GptUsageError,
+    format_token_count,
     usage_agy,
     usage_deepseek,
     usage_gpt,
@@ -55,18 +56,6 @@ _V2_GAUGE_RADIUS = 48
 _V2_GAUGE_ARC_WIDTH = 9
 _V3_HEADER_MIDDLE = 16
 _V3_HEADER_RULE_Y = 34
-_V3_GPT_LABEL_TOP = 42
-_V3_GPT_NUMBER_BASELINE = 160
-_V3_GPT_BAR_LEFT = 14
-_V3_GPT_BAR_RIGHT = 222
-_V3_GPT_BAR_TOP = 174
-_V3_GPT_BAR_BOTTOM = 184
-_V3_GPT_CAPTION_TOP = 192
-_V3_GPT_LOGO_SIZE = 20
-_V3_DIVIDER_X = 237
-_V3_DIVIDER_TOP = 45
-_V3_DIVIDER_BOTTOM = 200
-_V3_RIGHT_COLUMN_X = 250
 _V3_METRICS_BAND_TOP = 205
 _V3_KEYS_PER_VIEW = 4
 _V3_KEY_VIEW_SECONDS = 15 * 60
@@ -76,24 +65,16 @@ _V3_DEEPSEEK_VALUE_TOP = 250
 _V3_DEEPSEEK_DETAIL_TOP = 281
 _V3_DEEPSEEK_SEPARATOR_TOP = 238
 _V3_DEEPSEEK_SEPARATOR_BOTTOM = 280
-_V3_CREDIT_MIDDLE = 162
-_V3_CREDIT_TEXT_SIZE = 12
-_V3_CREDIT_LOGO_SIZE = 24
-_V3_CREDIT_TEXT_LOGO_GAP = 6
-_V3_CREDIT_LOGO_GAP = 5
-_V3_CREDIT_FILL = 0
-_V3_CREDIT_X_BIAS = 8
-_V3_CREDIT_LOGO_X_BIAS = 6
-_V3_CREDIT_Y_BIAS = 6
 _CHIP_RADIUS = 3
 _ONE_DECIMAL = Decimal("0.1")
 _WHOLE_NUMBER = Decimal("1")
 _DISPLAY_TIMEZONE = timezone(timedelta(hours=8))
 CPA_MGMT_KEY_FILE = "~/.config/zectrix/cpa_mgmt_key"
+CPA_PLUS_QUOTA_ACCOUNT_FILE = "~/.config/zectrix/cpa_plus_quota_account"
+CPA_BIG_QUOTA_ACCOUNT_FILE = "~/.config/zectrix/cpa_big_quota_account"
 _FONT_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 _LOGO_ASSET_DIR = Path(__file__).resolve().parent / "assets" / "logos"
 _V3_GPT_LOGO_FILE = _LOGO_ASSET_DIR / "gpt.png"
-_V3_DEEPSEEK_LOGO_FILE = _LOGO_ASSET_DIR / "deepseek.png"
 _AGY_GEMINI_LOGO_FILE = _LOGO_ASSET_DIR / "gemini.png"
 _AGY_CLAUDE_LOGO_FILE = _LOGO_ASSET_DIR / "claude.png"
 _MONTH_NAMES = (
@@ -372,8 +353,18 @@ def collect_usage(
         if not key:
             key = _read_optional_secret_file(cpa_mgmt_key_file)
         try:
-            result.gpt = usage_gpt(api_key=key, timeout=timeout)
-        except (GptUsageError, ValueError) as exc:
+            if include_gpt_metrics:
+                subscription = "pro"
+                account_env, account_file = "CPA_BIG_QUOTA_ACCOUNT", CPA_BIG_QUOTA_ACCOUNT_FILE
+            else:
+                subscription = "plus"
+                account_env, account_file = "CPA_PLUS_QUOTA_ACCOUNT", CPA_PLUS_QUOTA_ACCOUNT_FILE
+            account = os.getenv(account_env, "").strip() or _read_optional_secret_file(account_file)
+            result.gpt = usage_gpt(
+                api_key=key, timeout=timeout, live_only=True, account=account,
+                subscription=subscription,
+            )
+        except (GptUsageError, UsageImageError, ValueError) as exc:
             result.errors["gpt"] = str(exc)
 
         if include_gpt_metrics and (key or result.gpt is not None):
@@ -896,7 +887,7 @@ def _draw_gpt(
         draw,
         text=plan_text,
         left=14 + title_width + 7,
-        middle=60,
+        middle=62,
     )
 
     _draw_text(
@@ -979,7 +970,7 @@ def _draw_deepseek(
         draw,
         text="API",
         left=14 + title_width + 7,
-        middle=_DEEPSEEK_TOP + 6,
+        middle=_DEEPSEEK_TOP + 8,
     )
     _draw_text(
         draw,
@@ -1440,10 +1431,6 @@ def _render_ring_gauge(context: RenderContext) -> bytes:
     return output.getvalue()
 
 
-def _v3_reset_text(reset_in: Any) -> str:
-    return _format_reset_in(reset_in)
-
-
 def _v3_cap_height(
     draw: _Canvas,
     text: str,
@@ -1716,81 +1703,6 @@ def _paste_v3_logo(
     draw.image.paste(scaled, (_s(x), _s(middle - visible_height / 2)))
 
 
-def _draw_v3_credit(
-    draw: _Canvas,
-    *,
-    deepseek_logo: Image.Image | None,
-    gpt_logo: Image.Image | None,
-) -> None:
-    """Place the provider branding below the 5 HOUR quota."""
-
-    if deepseek_logo is None and gpt_logo is None:
-        return
-    if gpt_logo is not None and deepseek_logo is None:
-        caption = "ChatGPT"
-        size, gap = 13, 6
-        width = _V3_GPT_LOGO_SIZE + gap + draw.text_width(caption, size, "bold")
-        x = (_V3_RIGHT_COLUMN_X + _V2_CONTENT_RIGHT - width) / 2
-        middle = (_V3_GPT_BAR_TOP + _V3_GPT_BAR_BOTTOM) / 2
-        _paste_v3_logo(
-            draw,
-            gpt_logo,
-            x=x,
-            middle=middle,
-            size=_V3_GPT_LOGO_SIZE,
-        )
-        draw.cap_centered_text(
-            (x + _V3_GPT_LOGO_SIZE + gap, middle),
-            caption,
-            size=size,
-            weight="bold",
-        )
-        return
-
-    caption = "Powered by"
-    caption_size = _V3_CREDIT_TEXT_SIZE
-    logo_size = _V3_CREDIT_LOGO_SIZE
-    middle = _V3_CREDIT_MIDDLE
-    logo_items: list[tuple[Image.Image, float]] = []
-    if gpt_logo is not None:
-        logo_items.append((gpt_logo, logo_size))
-    if deepseek_logo is not None:
-        logo_items.append((deepseek_logo, logo_size + 4))
-
-    caption_width = draw.text_width(caption, caption_size, "credit")
-    logo_width = sum(size for _, size in logo_items)
-    gap_width = _V3_CREDIT_TEXT_LOGO_GAP + max(
-        0,
-        len(logo_items) - 1,
-    ) * _V3_CREDIT_LOGO_GAP
-    total_width = caption_width + gap_width + logo_width
-    column_left = float(_V3_RIGHT_COLUMN_X)
-    column_right = float(_V2_CONTENT_RIGHT)
-    column_center = (
-        (column_left + column_right) / 2 + _V3_CREDIT_X_BIAS
-    )
-    x = column_center - total_width / 2
-    middle += _V3_CREDIT_Y_BIAS
-    draw.cap_centered_text(
-        (x, middle),
-        caption,
-        size=caption_size,
-        weight="credit",
-        fill=_V3_CREDIT_FILL,
-        anchor="lm",
-    )
-    x += (
-        caption_width
-        + _V3_CREDIT_TEXT_LOGO_GAP
-        + _V3_CREDIT_LOGO_X_BIAS
-    )
-    for index, (logo, size) in enumerate(logo_items):
-        _paste_v3_logo(draw, logo, x=x, middle=middle, size=size)
-        x += size
-        if index < len(logo_items) - 1:
-            x += _V3_CREDIT_LOGO_GAP
-
-
 def _draw_v3_light_chip(
     draw: _Canvas,
     *,
@@ -1836,181 +1748,55 @@ def _draw_v3_light_chip(
 def _draw_v3_gpt(
     draw: _Canvas,
     usage: Mapping[str, Any] | None,
-    *,
-    deepseek_logo: Image.Image | None = None,
-    gpt_logo: Image.Image | None = None,
 ) -> None:
-    label_left = "GPT"
-    label_right = "WEEK"
-    gap = 6
-    dot_size = 2
-    _draw_text(
-        draw,
-        (14, _V3_GPT_LABEL_TOP),
-        label_left,
-        size=12,
-        weight="bold",
-    )
-    left_width = draw.text_width(label_left, 12, "bold")
-    label_middle = _v3_cap_middle(
-        draw,
-        label_left,
-        top=_V3_GPT_LABEL_TOP,
-        size=12,
-        weight="bold",
-    )
-    dot_x = 14 + left_width + gap
-    dot_y = round(label_middle) - 1
-    draw.fill_rect(
-        dot_x,
-        dot_y,
-        dot_x + dot_size,
-        dot_y + dot_size,
-        fill=0,
-    )
-    _draw_text(
-        draw,
-        (dot_x + dot_size + gap, _V3_GPT_LABEL_TOP),
-        label_right,
-        size=12,
-        weight="bold",
-    )
-    _draw_text(
-        draw,
-        (_V3_RIGHT_COLUMN_X, _V3_GPT_LABEL_TOP),
-        "5 HOUR",
-        size=12,
-        weight="bold",
-    )
-    draw.line(
-        (
-            _s(_V3_DIVIDER_X),
-            _s(_V3_DIVIDER_TOP),
-            _s(_V3_DIVIDER_X),
-            _s(_V3_DIVIDER_BOTTOM),
-        ),
-        fill=0,
-        width=_s(2),
-    )
+    left, right = _V2_MARGIN, _V2_CONTENT_RIGHT
+    draw.cap_centered_text((left, 55), "GPT", size=13, weight="black")
+    weekly_left = left + draw.text_width("GPT", 13, "black") + 10
+    draw.cap_centered_text((weekly_left, 55), "WEEKLY", size=13, weight="black")
 
-    if not isinstance(usage, Mapping):
-        _draw_v2_unavailable(
+    plan = str((usage or {}).get("user_level") or "").strip().upper()
+    if plan:
+        _draw_v2_chip(
             draw,
-            center=(_LOGICAL_WIDTH / 2, 120),
+            text="PRO" if plan in {"PROLITE", "PRO_LITE"} else plan,
+            right=right,
+            middle=55,
+            size=10,
+            pad_x=7,
+            pad_y=4,
         )
+
+    remaining = _remaining_quota_percent(usage, "week")
+    if remaining is None:
+        _draw_v2_unavailable(draw, center=(_LOGICAL_WIDTH / 2, 125))
         return
 
-    # Plan chip anchors the top-right corner of the GPT block, cap-aligned
-    # with the section labels.
-    plan = usage.get("user_level")
-    plan_text = (
-        str(plan).strip().upper()
-        if isinstance(plan, str) and plan.strip()
-        else "PLUS"
-    )
-    _draw_v2_chip(
+    _draw_fitted_number_with_unit(
         draw,
-        text=plan_text,
-        right=386,
-        middle=label_middle,
-        size=9,
-        pad_x=5,
-        pad_y=3,
+        x=left - 5,
+        baseline=155,
+        number_text=_whole_number(remaining),
+        max_width=222,
+        number_size=112,
+        minimum_number_size=82,
+        unit_size=24,
+    )
+    draw.cap_centered_text((left, 165), "REMAINING", size=10, weight="bold")
+
+    draw.line((_s(240), _s(79), _s(240), _s(157)), fill=0, width=_s(1))
+    reset_left = 254
+    draw.cap_centered_text((reset_left, 55), "RESET", size=13, weight="bold")
+    _fit_cap_centered_text(
+        draw,
+        (reset_left, 113),
+        _format_reset_in(_nested(usage, "week", "reset_in")),
+        max_width=right - reset_left,
+        size=38,
+        minimum_size=17,
+        weight="black",
     )
 
-    week_percent = _remaining_quota_percent(usage, "week")
-    if week_percent is None:
-        _draw_text(
-            draw,
-            (14, 118),
-            "N/A",
-            size=30,
-            weight="black",
-        )
-    else:
-        _draw_fitted_number_with_unit(
-            draw,
-            x=10,
-            baseline=_V3_GPT_NUMBER_BASELINE,
-            number_text=_whole_number(week_percent),
-            max_width=215,
-            number_size=115,
-            minimum_number_size=84,
-            unit_size=22,
-        )
-
-    draw.outline_rect(
-        _s(_V3_GPT_BAR_LEFT),
-        _s(_V3_GPT_BAR_TOP),
-        _s(_V3_GPT_BAR_RIGHT),
-        _s(_V3_GPT_BAR_BOTTOM),
-        outline=0,
-        width=_s(2),
-    )
-    if week_percent is not None:
-        bounded = max(Decimal("0"), min(Decimal("100"), week_percent))
-        fill_width = round(
-            float(bounded / Decimal("100"))
-            * (_V3_GPT_BAR_RIGHT - _V3_GPT_BAR_LEFT)
-        )
-        if fill_width > 0:
-            draw.fill_rect(
-                _s(_V3_GPT_BAR_LEFT),
-                _s(_V3_GPT_BAR_TOP),
-                _s(_V3_GPT_BAR_LEFT + fill_width),
-                _s(_V3_GPT_BAR_BOTTOM),
-                fill=0,
-            )
-    _draw_text(
-        draw,
-        (14, _V3_GPT_CAPTION_TOP),
-        f"RESET {_v3_reset_text(_nested(usage, 'week', 'reset_in'))}",
-        size=11,
-        weight="bold",
-    )
-
-    five_hour_percent = _remaining_quota_percent(usage, "5h")
-    if five_hour_percent is None:
-        _draw_text(
-            draw,
-            (_V3_RIGHT_COLUMN_X, 93),
-            "N/A",
-            size=24,
-            weight="black",
-        )
-    else:
-        _draw_fitted_number_with_unit(
-            draw,
-            x=_V3_RIGHT_COLUMN_X,
-            baseline=119,
-            number_text=_whole_number(five_hour_percent),
-            max_width=136,
-            number_size=56,
-            minimum_number_size=32,
-            unit_size=16,
-            weight="black",
-        )
-    _draw_bar_box(
-        draw,
-        left=_V3_RIGHT_COLUMN_X,
-        top=129,
-        right=386,
-        bottom=139,
-        percent=five_hour_percent,
-    )
-    _draw_text(
-        draw,
-        (_V3_RIGHT_COLUMN_X, 145),
-        "RESET "
-        f"{_v3_reset_text(_nested(usage, '5h', 'reset_in'))}",
-        size=11,
-        weight="bold",
-    )
-    _draw_v3_credit(
-        draw,
-        deepseek_logo=deepseek_logo,
-        gpt_logo=gpt_logo,
-    )
+    _draw_bar_box(draw, left=left, top=176, right=237, bottom=188, percent=remaining)
 
 
 def _draw_v3_deepseek_metric(
@@ -2152,9 +1938,9 @@ def _usd_estimate(value: Any) -> str:
     amount = _number(value)
     if amount is None or not amount.is_finite():
         return "N/A"
-    if 0 < amount < Decimal("0.01"):
-        return "<$0.01"
-    return f"${amount:,.2f}"
+    if 0 < amount < _ONE_DECIMAL:
+        return "<$0.1"
+    return f"${amount.quantize(_ONE_DECIMAL, rounding=ROUND_HALF_UP):,.1f}"
 
 
 def _draw_v3_cpa_metrics(
@@ -2162,68 +1948,107 @@ def _draw_v3_cpa_metrics(
     metrics: Mapping[str, Any] | None,
     updated_at: datetime,
 ) -> None:
-    draw.fill_rect(
-        0, _s(_V3_METRICS_BAND_TOP), _s(_LOGICAL_WIDTH), _s(_LOGICAL_HEIGHT), fill=0
-    )
-    draw.line((_s(_V3_DIVIDER_X), _s(216), _s(_V3_DIVIDER_X), _s(288)), fill=255)
-    draw.cap_centered_text((14, 220), "CPA TODAY", size=11, weight="black", fill=255)
-    draw.cap_centered_text(
-        (222, 220), "USD EST.", size=9, weight="bold", fill=255, anchor="rm"
-    )
-
+    draw.fill_rect(0, _s(198), _s(_LOGICAL_WIDTH), _s(_LOGICAL_HEIGHT), fill=0)
     data = metrics or {}
-    for x, label, value in (
-        (14, "TOTAL SPEND", _usd_estimate(data.get("cost_usd"))),
-        (126, "CACHE HIT", _one_decimal(data.get("cache_hit_percent"), "%")),
+    split_x = _LOGICAL_WIDTH // 4
+    draw.line((_s(split_x), _s(210), _s(split_x), _s(287)), fill=255, width=_s(1))
+    detail_center_y = 270
+    key_row_step = 20
+    metric_left = _V2_MARGIN
+    metric_width = split_x - 2 * metric_left
+    tokens = data.get("cycle_tokens")
+    token_display = "N/A"
+    if type(tokens) is int and tokens >= 0:
+        token_display = format_token_count(tokens) if tokens >= 1_000 else str(tokens)
+    cache_hit = _number(data.get("cycle_cache_hit_percent"))
+    if cache_hit is not None and not cache_hit.is_finite():
+        cache_hit = None
+    for label_y, value_y, label, value in (
+        (209, 229, "CYCLE TOKENS", token_display),
+        (
+            detail_center_y - key_row_step / 2, detail_center_y + key_row_step / 2,
+            "CACHE HIT", _one_decimal(cache_hit, "%"),
+        ),
     ):
-        _fit_cap_centered_text(
-            draw, (x, 249), value, max_width=100, size=26, minimum_size=12,
-            weight="black", fill=255,
+        draw.cap_centered_text(
+            (metric_left, label_y), label, size=10, weight="bold", fill=255,
         )
-        draw.cap_centered_text((x, 274), label, size=10, weight="bold", fill=255)
+        _fit_cap_centered_text(
+            draw, (metric_left, value_y), value, max_width=metric_width,
+            size=21, minimum_size=13, weight="black", fill=255,
+        )
 
-    left = _V3_RIGHT_COLUMN_X
-    right = _V2_CONTENT_RIGHT
-    draw.cap_centered_text((left, 220), "BY KEY", size=11, weight="black", fill=255)
+    label_left = split_x + 14
+    draw.cap_centered_text((label_left, 229), "USAGE", size=12, weight="black", fill=255)
+    columns = ((194, "CYCLE", "cycle_cost_usd"), (296, "TOTAL", "cost_usd"))
+    for x, heading, field in columns:
+        draw.cap_centered_text(
+            (x, 209), heading, size=11, weight="bold", fill=255,
+        )
+        _fit_cap_centered_text(
+            draw, (x, 229), _usd_estimate(data.get(field)), max_width=90,
+            size=21, minimum_size=13, weight="black", fill=255,
+        )
+
+    key_right = _V2_CONTENT_RIGHT
+    draw.line((_s(label_left), _s(246), _s(key_right), _s(246)), fill=255, width=_s(1))
     keys = data.get("keys") or []
     views = max(1, (len(keys) + _V3_KEYS_PER_VIEW - 1) // _V3_KEYS_PER_VIEW)
     view = int(updated_at.timestamp() // _V3_KEY_VIEW_SECONDS) % views
-    if views > 1:
-        draw.cap_centered_text(
-            (right, 220), f"{view + 1}/{views}",
-            size=9, weight="bold", fill=255, anchor="rm",
-        )
-
     start = view * _V3_KEYS_PER_VIEW
     visible = keys[start : start + _V3_KEYS_PER_VIEW]
+    if views > 1:
+        page = f"{view + 1}/{views}"
+        draw.cap_centered_text(
+            (key_right, 287), page, size=9, weight="bold", fill=255, anchor="rm",
+        )
+        key_right -= math.ceil(draw.text_width(page, 9, "bold")) + 6
     if not visible:
         draw.cap_centered_text(
-            (left, 261), "USAGE UNAVAILABLE" if metrics is None else "NO KEY USAGE",
+            (label_left, detail_center_y), "UNAVAILABLE" if metrics is None else "NO KEY USAGE",
             size=10, weight="bold", fill=255,
         )
         return
 
-    row_spacing = 20 if len(visible) <= 2 else 16
-    first_row = 261 - row_spacing * (len(visible) - 1) / 2
+    compact = len(visible) > 2
+    row_step = 11 if compact else key_row_step
+    first_y = detail_center_y - row_step * (len(visible) - 1) / 2
+    label_size, value_size = (10, 11) if compact else (11, 15)
+    label_width = columns[0][0] - label_left - 10
     for index, key in enumerate(visible):
-        y = first_row + index * row_spacing
-        amount = _usd_estimate(key.get("cost_usd"))
+        y = first_y + row_step * index
         label = str(key["label"])
-        amount_width = min(64, draw.text_width(amount, 13, "black"))
-        label_width = right - left - amount_width - 9
-        if draw.text_width(label, 12, "bold") > label_width:
-            while label and draw.text_width(label + "…", 12, "bold") > label_width:
+        if label.casefold() in {"myh", "wdy"}:
+            label = label.upper()
+        if label.startswith("KEY …") and draw.text_width(label, label_size, "black") > label_width:
+            label = label.removeprefix("KEY ")
+        if draw.text_width(label, label_size, "black") > label_width:
+            while label and draw.text_width(label + "…", label_size, "black") > label_width:
                 label = label[:-1]
             label += "…"
-        draw.cap_centered_text((left, y), label, size=12, weight="bold", fill=255)
-        _fit_cap_centered_text(
-            draw, (right, y), amount, max_width=64, size=13, minimum_size=9,
-            weight="black", fill=255, anchor="rm",
-        )
+        draw.cap_centered_text((label_left, y), label, size=label_size, weight="black", fill=255)
+        for x, _, field in columns:
+            _fit_cap_centered_text(
+                draw, (x, y), _usd_estimate(key.get(field)), max_width=min(90, key_right - x),
+                size=value_size, minimum_size=9, weight="bold", fill=255,
+            )
+
+
+def _draw_v3_gpt_credit(draw: _Canvas) -> None:
+    logo = _load_v3_logo(_V3_GPT_LOGO_FILE)
+    if logo is None:
+        return
+    logo_size, middle = 20, 165
+    logo_left = _V2_CONTENT_RIGHT - logo_size
+    draw.cap_centered_text(
+        (logo_left - 6, middle), "Powered by", size=12,
+        weight="credit", anchor="rm",
+    )
+    _paste_v3_logo(draw, logo, x=logo_left, middle=middle, size=logo_size)
 
 
 def _render_big(context: RenderContext) -> bytes:
-    """Render the GPT quotas and CPA daily usage, with a DeepSeek-only fallback."""
+    """Render the GPT weekly quota and CPA usage."""
 
     draw = _Canvas(context.width, context.height)
     _draw_v3_header(draw, context.updated_at, context.slogan)
@@ -2232,16 +2057,8 @@ def _render_big(context: RenderContext) -> bytes:
         and context.gpt_metrics is None
         and context.deepseek is not None
     )
-    _draw_v3_gpt(
-        draw,
-        context.gpt,
-        deepseek_logo=(
-            _load_v3_logo(_V3_DEEPSEEK_LOGO_FILE, silhouette=True)
-            if deepseek_only
-            else None
-        ),
-        gpt_logo=_load_v3_logo(_V3_GPT_LOGO_FILE),
-    )
+    _draw_v3_gpt(draw, context.gpt)
+    _draw_v3_gpt_credit(draw)
     if deepseek_only:
         _draw_v3_deepseek(draw, context.deepseek)
     else:
@@ -2544,7 +2361,7 @@ def _render_agy(context: RenderContext) -> bytes:
         logo=gemini_logo,
         title="GEMINI 4",
         title_size=14,
-        chip_text="CARBON · NEON · HYDROGEN",
+        chip_text="CARBON · NEON · HELIUM",
         chip_size=10,
         chip_pad_x=6,
         chip_pad_y=2,
@@ -2719,7 +2536,7 @@ register_design(
 register_design(
     "big",
     _render_big,
-    description="GPT quotas, daily CPA spend by key, and overall cache hit rate",
+    description="GPT weekly quota and all-time CPA spend, cache hit rate, and per-key spend",
     auto_rotate=False,
 )
 register_design(

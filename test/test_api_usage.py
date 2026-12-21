@@ -53,7 +53,7 @@ class CompactTokensTests(unittest.TestCase):
 
         for tokens, expected in cases.items():
             with self.subTest(tokens=tokens):
-                self.assertEqual(api_usage._compact_tokens(tokens), expected)
+                self.assertEqual(api_usage.format_token_count(tokens), expected)
 
 
 class GptUsageTests(unittest.TestCase):
@@ -122,6 +122,64 @@ class GptUsageTests(unittest.TestCase):
         self.assertIsNone(result["5h"]["reset_in"])
         self.assertEqual(result["week"]["reset_in"], "now")
 
+    def test_uses_pro_lite_single_window_as_weekly_quota(self):
+        payload = {
+            "quota": {
+                "source": "live (wham/usage)",
+                "email": "new@example.com",
+                "plan_type": "prolite",
+                "primary_5h_left_pct": 63,
+                "primary_5h_used_pct": 37,
+                "primary_reset_cst": "12-22 00:21",
+                "primary_countdown": "6天9小时后重置",
+                "secondary_7d_left_pct": 100,
+                "secondary_7d_used_pct": 0,
+            }
+        }
+        with patch("api_usage._cpa_payload", return_value=payload) as request:
+            result = api_usage.usage_gpt(
+                api_key="test-key", account="NEW@example.com", subscription="pro"
+            )
+
+        request.assert_called_once_with(api_usage.CPA_QUOTA_URL + "?plan=pro", "test-key", 10)
+        self.assertEqual(
+            result,
+            {
+                "user_level": "PROLITE",
+                "week": {
+                    "remaining_percent": 63.0,
+                    "used_percent": 37.0,
+                    "reset_time": "12-22 00:21",
+                    "reset_in": "6d9h",
+                },
+            },
+        )
+
+    def test_plus_quota_never_displays_a_pro_response_or_cached_headers(self):
+        for quota, error in (
+            ({"source": "live (wham/usage)", "plan_type": "prolite"}, "different GPT subscription"),
+            ({"source": "cached headers", "plan_type": "plus"}, "did not return live"),
+        ):
+            with (
+                self.subTest(quota=quota),
+                patch("api_usage._cpa_payload", return_value={"quota": quota}) as request,
+                self.assertRaisesRegex(api_usage.GptUsageError, error),
+            ):
+                api_usage.usage_gpt(api_key="test-key", subscription="plus")
+            request.assert_called_once_with(api_usage.CPA_QUOTA_URL + "?plan=plus", "test-key", 10)
+
+    def test_rejects_accountless_cache_or_a_different_live_account(self):
+        for quota, error in (
+            ({"source": "headers"}, "did not return live"),
+            ({"source": "live (wham/usage)", "email": "old@example.com"}, "different GPT account"),
+        ):
+            with (
+                self.subTest(source=quota["source"]),
+                patch("api_usage._cpa_payload", return_value={"quota": quota}),
+                self.assertRaisesRegex(api_usage.GptUsageError, error),
+            ):
+                api_usage.usage_gpt(api_key="test-key", account="new@example.com")
+
     def test_compacts_countdowns_for_eink(self):
         for value, expected in (
             ("3小时后重置", "3h"),
@@ -159,35 +217,40 @@ class GptUsageTests(unittest.TestCase):
             with self.assertRaisesRegex(api_usage.GptUsageError, "primary_5h_left_pct"):
                 api_usage.usage_gpt(api_key="test-key")
 
-    def test_reads_today_totals_and_preserves_safe_per_key_labels(self):
+    def test_reads_cycle_tokens_cache_rate_and_spend_separately_from_all_time_and_rolling_metrics(self):
         payload = {
             "totals": {
-                "today": {"total_cost_usd": 2.003, "cache_hit_rate_pct": 94.81},
-                "all_time": {"total_cost_usd": 99, "cache_hit_rate_pct": 7.0},
+                "cycle_cost_usd": 2,
+                "total_cost_usd": 99.003,
+                "cycle_tokens": 42_000,
+                "cycle_cache_hit_rate_pct": 91.7,
+                "cache_hit_rate_72h_pct": 7.0,
             },
-            "by_key": {
-                "today": [
-                    {"label": "Workspace", "total_cost_usd": 2},
-                    {
-                        "label": "sk-replaced",
-                        "api_key_masked": "sk-example...AB12",
-                        "total_cost_usd": 0.003,
-                    },
-                ]
-            },
+            "by_key": [
+                {"label": "Workspace", "cycle_cost_usd": 2, "total_cost_usd": 99},
+                {
+                    "label": "sk-replaced",
+                    "api_key_masked": "sk-example...AB12",
+                    "cycle_cost_usd": 0,
+                    "total_cost_usd": 0.003,
+                },
+            ],
         }
         with patch("api_usage.build_opener") as mocked_opener:
             open_request = mocked_opener.return_value.open
             open_request.return_value = _FakeResponse(payload)
             result = api_usage.usage_gpt_metrics(api_key="test-key")
 
-        self.assertEqual(open_request.call_args.args[0].full_url, api_usage.CPA_BY_KEY_URL)
+        self.assertEqual(open_request.call_args.args[0].full_url, api_usage.CPA_DASHBOARD_URL)
         self.assertEqual(result, {
-            "cost_usd": 2.003,
-            "cache_hit_percent": 94.81,
+            "cycle_cost_usd": 2.0,
+            "cost_usd": 99.003,
+            "cycle_tokens": 42_000,
+            "cycle_cache_hit_percent": 91.7,
+            "cache_hit_percent": 7.0,
             "keys": [
-                {"label": "Workspace", "cost_usd": 2.0},
-                {"label": "KEY …AB12", "cost_usd": 0.003},
+                {"label": "Workspace", "cycle_cost_usd": 2.0, "cost_usd": 99.0},
+                {"label": "KEY …AB12", "cycle_cost_usd": 0.0, "cost_usd": 0.003},
             ],
         })
 
@@ -198,7 +261,7 @@ class GptUsageTests(unittest.TestCase):
             {"api_key_masked": masked_b, "label": "API label", "total_cost_usd": 5},
             {"api_key_masked": masked_a, "label": "API label", "total_cost_usd": 1},
         ]
-        payload = {"totals": {"today": {}}, "by_key": {"today": rows}}
+        payload = {"totals": {"cache_hit_rate_72h_pct": 95.0}, "by_key": rows}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cpa_key_labels.json"
             path.write_text(
@@ -212,9 +275,11 @@ class GptUsageTests(unittest.TestCase):
                 result = api_usage.usage_gpt_metrics(api_key="test-key")
 
         self.assertEqual(result["keys"], [
-            {"label": "workspace-b", "cost_usd": 5.0},
-            {"label": "workspace-a", "cost_usd": 1.0},
+            {"label": "workspace-b", "cycle_cost_usd": None, "cost_usd": 5.0},
+            {"label": "workspace-a", "cycle_cost_usd": None, "cost_usd": 1.0},
         ])
+        self.assertIsNone(result["cycle_tokens"])
+        self.assertIsNone(result["cycle_cache_hit_percent"])
 
 
 class DeepSeekUsageTests(unittest.TestCase):

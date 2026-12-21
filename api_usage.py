@@ -20,6 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 CPA_QUOTA_URL = "https://38.207.166.116.sslip.io:9443/usage/quota"
 CPA_BY_KEY_URL = "https://38.207.166.116.sslip.io:9443/usage/by-key"
+CPA_DASHBOARD_URL = "https://38.207.166.116.sslip.io:9443/usage/dashboard"
 CPA_KEY_LABELS_FILE = "~/.config/zectrix/cpa_key_labels.json"
 DEEPSEEK_USAGE_AMOUNT_URL = (
     "https://platform.deepseek.com/api/v0/usage/by_api_key/amount"
@@ -203,21 +204,51 @@ def usage_gpt(
     api_key: str | None = None,
     *,
     timeout: float = 10.0,
+    live_only: bool = False,
+    account: str | None = None,
+    subscription: str | None = None,
 ) -> dict[str, Any]:
-    """Read the CPA 5-hour and weekly GPT quota using ``CPA_MGMT_KEY``.
+    """Read the GPT quota windows available in the CPA response.
 
     An explicit ``api_key`` overrides the environment. Reset times are passed
     through in the server's UTC+8 format; countdowns are shortened for display.
+    A requested subscription or account must match the live response;
+    cached headers lack an account identity.
     """
 
-    quota = _cpa_payload(CPA_QUOTA_URL, api_key, timeout).get("quota")
+    plans = {"plus": {"PLUS"}, "pro": {"PRO", "PROLITE", "PRO_LITE"}}
+    if subscription is not None and subscription not in plans:
+        raise ValueError("GPT subscription must be plus or pro")
+    url = CPA_QUOTA_URL
+    if subscription is not None:
+        url += "?" + urlencode({"plan": subscription})
+    quota = _cpa_payload(url, api_key, timeout).get("quota")
     if not isinstance(quota, dict):
+        if subscription is not None and quota is None:
+            raise GptUsageError(f"CPA has no live GPT {subscription.upper()} quota")
         raise GptUsageError("GPT quota response must contain a quota object")
+
+    live = quota.get("source") == "live (wham/usage)"
+    if (live_only or account or subscription is not None) and not live:
+        raise GptUsageError("CPA did not return live GPT quota")
+    if account:
+        email = quota.get("email")
+        if not isinstance(email, str) or email.strip().casefold() != account.strip().casefold():
+            raise GptUsageError("CPA returned quota for a different GPT account")
+
+    plan = str(quota.get("plan_type") or "").strip().upper()
+    if subscription is not None and plan not in plans[subscription]:
+        raise GptUsageError("CPA returned quota for a different GPT subscription")
+    plan = plan or "PLUS"
+    if plan in {"PROLITE", "PRO_LITE"}:
+        # The deployed CPA collector flattens the first window into its 5h
+        # fields. Pro Lite returns a single 7-day window in that position.
+        return {"week": _gpt_quota_window(quota, "primary", "5h"), "user_level": plan}
 
     return {
         "5h": _gpt_quota_window(quota, "primary", "5h"),
         "week": _gpt_quota_window(quota, "secondary", "7d"),
-        "user_level": str(quota.get("plan_type") or "plus").upper(),
+        "user_level": plan,
     }
 
 
@@ -235,15 +266,13 @@ def usage_gpt_metrics(
     *,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Read today's CPA cost and cache rate across keys and the per-key costs."""
+    """Read CPA token usage, cache rates and spend for the dashboard."""
 
-    payload = _cpa_payload(CPA_BY_KEY_URL, api_key, timeout)
+    payload = _cpa_payload(CPA_DASHBOARD_URL, api_key, timeout)
     totals = payload.get("totals")
-    today = totals.get("today") if isinstance(totals, dict) else None
-    by_key = payload.get("by_key")
-    rows = by_key.get("today") if isinstance(by_key, dict) else None
-    if not isinstance(today, dict) or not isinstance(rows, list):
-        raise GptUsageError("CPA usage response is missing today's totals or key data")
+    rows = payload.get("by_key")
+    if not isinstance(totals, dict) or not isinstance(rows, list):
+        raise GptUsageError("CPA dashboard response is missing totals or key data")
 
     labels = _cpa_key_labels()
     keys = []
@@ -267,11 +296,19 @@ def usage_gpt_metrics(
                 else None
             )
             label = f"KEY …{suffix[1]}" if suffix else f"KEY {index:02d}"
-        keys.append({"label": label, "cost_usd": _cpa_number(row.get("total_cost_usd"))})
+        keys.append({
+            "label": label,
+            "cycle_cost_usd": _cpa_number(row.get("cycle_cost_usd")),
+            "cost_usd": _cpa_number(row.get("total_cost_usd")),
+        })
 
+    cycle_tokens = totals.get("cycle_tokens")
     return {
-        "cost_usd": _cpa_number(today.get("total_cost_usd")),
-        "cache_hit_percent": _cpa_number(today.get("cache_hit_rate_pct")),
+        "cycle_cost_usd": _cpa_number(totals.get("cycle_cost_usd")),
+        "cost_usd": _cpa_number(totals.get("total_cost_usd")),
+        "cycle_tokens": cycle_tokens if type(cycle_tokens) is int and cycle_tokens >= 0 else None,
+        "cycle_cache_hit_percent": _cpa_number(totals.get("cycle_cache_hit_rate_pct")),
+        "cache_hit_percent": _cpa_number(totals.get("cache_hit_rate_72h_pct")),
         "keys": keys,
     }
 
@@ -597,7 +634,8 @@ def _rounded_decimal(value: Decimal) -> float:
     )
 
 
-def _compact_tokens(tokens: int) -> str:
+def format_token_count(tokens: int) -> str:
+    """Format a token count in compact units for display."""
     units = (
         (1, ""),
         (1_000, "K"),
@@ -735,7 +773,7 @@ def usage_deepseek(
 
     return {
         "month": {
-            "tokens": _compact_tokens(month_tokens["total"]),
+            "tokens": format_token_count(month_tokens["total"]),
             "cost_cny": _rounded_decimal(
                 _deepseek_cost_cny(
                     cost_payload,
@@ -745,7 +783,7 @@ def usage_deepseek(
             ),
         },
         "today": {
-            "tokens": _compact_tokens(today_tokens["total"]),
+            "tokens": format_token_count(today_tokens["total"]),
             "cost_cny": _rounded_decimal(
                 _deepseek_cost_cny(
                     cost_payload,

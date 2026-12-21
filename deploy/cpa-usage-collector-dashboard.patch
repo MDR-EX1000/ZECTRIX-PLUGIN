@@ -1,0 +1,50 @@
+--- usage_collector.py
++++ usage_collector.py
+@@ -20,4 +20,6 @@
+ import urllib.parse
+ import urllib.request
++
++from cpa_dashboard import dashboard_usage
+
+ MGMT_KEY_PATH = "/etc/cli-proxy-api/mgmt.key"
+@@ -352,8 +354,12 @@
+                 "primary_5h_left_pct": max(0, 100 - p_used),
+                 "primary_reset_cst": p_dt,
++                "primary_reset_at": p_reset,
++                "primary_window_seconds": pw.get("limit_window_seconds"),
+                 "primary_countdown": p_cd,
+                 "secondary_7d_used_pct": s_used,
+                 "secondary_7d_left_pct": max(0, 100 - s_used),
+                 "secondary_reset_cst": s_dt,
++                "secondary_reset_at": s_reset,
++                "secondary_window_seconds": sw.get("limit_window_seconds"),
+                 "secondary_countdown": s_cd,
+             }
+@@ -830,5 +836,8 @@
+             path = parsed.path
+             qs = urllib.parse.parse_qs(parsed.query)
+-            api_paths = {"/usage.json", "/usage/summary", "/usage/quota", "/usage/by-key", "/usage/tokens"}
++            api_paths = {
++                "/usage.json", "/usage/summary", "/usage/quota", "/usage/by-key",
++                "/usage/tokens", "/usage/dashboard",
++            }
+             if not self.is_authed():
+                 if path in api_paths:
+@@ -847,3 +856,17 @@
+                     return
+                 self.send_json(200, {"quota": fetch_live_quota(None, plan=plans[0])})
++                return
++
++            if path == "/usage/dashboard":
++                quota = fetch_live_quota(None, plan="pro") or {}
++                conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", timeout=5, uri=True)
++                try:
++                    payload = dashboard_usage(
++                        conn, quota, now=datetime.datetime.now(datetime.timezone.utc),
++                        cycle_state_path=f"{DB_PATH}.cycle-state",
++                        label_key=label_for_key, mask_key=mask_key,
++                    )
++                finally:
++                    conn.close()
++                self.send_json(200, payload)
+                 return

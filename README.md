@@ -60,9 +60,42 @@ Slogan 仍然保持原有的 14 条轮换和英文/中文隔天交替。当前�
 
 - `daily-grid`：V1，横向用量网格版，参与自动轮换
 - `ring-gauge`：V2，环形配额仪表盘，参与自动轮换
-- `big`：V3，上半屏突出 GPT 周配额和 5 小时配额，下半屏显示 CPA 今日美元
-  估算总额、总体缓存命中率和各 Key 的估算金额。超过 4 个 Key 时每 15 分钟
-  切换一组。此设计不参与自动轮换。
+- `big`：V3，上半屏显示 GPT PRO 周配额和重置倒计时；下半屏显示
+  CPA 本周期的 token 总量和缓存命中率、本周期和历史累计的美元估算，以及各 Key 对应的两项金额。超过 4
+  个 Key 时每 15 分钟切换一组。此设计不参与自动轮换。
+
+第一页（`daily-grid`、`ring-gauge`）读取 GPT Plus 的 5 小时和周额度，第二页
+（`big`）读取 GPT PRO 周额度。两页分别向 CPA 的 `/usage/quota` 请求
+`?plan=plus` 和 `?plan=pro`，只显示与套餐匹配的实时额度。
+可通过 `CPA_PLUS_QUOTA_ACCOUNT` 或 `~/.config/zectrix/cpa_plus_quota_account`
+核对第一页的上游账号邮箱，第二页对应 `CPA_BIG_QUOTA_ACCOUNT` 或
+`~/.config/zectrix/cpa_big_quota_account`。如果返回其他账号，额度显示为不可用。
+第二页下半屏通过 CPA 的 `/usage/dashboard` 读取统计。首次从 PRO 的周重置时间
+向前推 7 天确定起点，之后将同一账号的已确认窗口保存在用量库旁的 `.cycle-state` 文件中。
+到期后收到同一账号的新窗口，或到期前重置时间至少后移 60 秒且额度已用比例下降时，切换至新起点。
+小于 60 秒的重置时间漂移、短暂取不到配额或返回其他账号，均不移动起点。
+期间 CPA 全站消耗计入 `CYCLE`，收集器保存的所有历史消耗计入 `TOTAL`，不随周期重置。
+右侧 `USAGE` 的金额显示一位小数，细线下是按用户 API Key 列出的明细。
+左侧 `CYCLE TOKENS` 是本周期内所有 Key 的总 token 数；`CACHE HIT` 是同一周期内
+命中缓存的输入 token 总数除以输入 token 总数，显示一位小数。没有输入时，命中率显示 `N/A`。
+尚无有效周期时，本周期读数显示 `N/A`，`TOTAL` 仍可用。
+
+如果确认发生了 OpenAI `GLOBAL RESET`，但 PRO 的周重置时间没有变化，可以在 CPA 服务器
+手动记录实际重置时间。用准确的时间（带时区）替换示例中的 `RESET_TIME`：
+
+```bash
+python3 /opt/cliproxyapi/cpa_dashboard.py \
+  --cycle-state /var/lib/cli-proxy-api/usage_stats.db.cycle-state \
+  --confirm-global-reset RESET_TIME  # 格式：YYYY-MM-DDTHH:MM:SS+08:00
+```
+
+时间必须处在已确认的有效周期内，且不能早于当前 `CYCLE ORIGIN` 或晚于现在。
+下次刷新起，第二页的本周期金额、token 和缓存命中率从这个时间算起；上方的 `RESET`
+和 `TOTAL` 都不受影响。下一个确认的周起点晚于这次重置时，自动恢复按周统计。
+
+更新 CPA 收集器时，将本仓库的 `cpa_dashboard.py` 放在 `usage_collector.py` 同目录，
+并应用 `deploy/cpa-usage-collector-dashboard.patch`。该补丁基于已支持 `?plan=plus`
+和 `?plan=pro` 的收集器版本，为已鉴权的 `/usage/dashboard` 添加统计接口。
 
 可以在 `~/.config/zectrix/cpa_key_labels.json` 中为 `big` 页配置 Key 别名。
 JSON 的键使用 CPA 返回的 `api_key_masked`，值是显示名称，例如
