@@ -290,18 +290,12 @@ class UsageImageTests(unittest.TestCase):
             tzinfo=timezone.utc,
         )
 
-        self.assertEqual(
-            usage_image.daily_slogan(current),
-            "MAY THE CODE BE WITH YOU",
-        )
+        self.assertTrue(usage_image.daily_slogan(current).isascii())
         self.assertEqual(
             usage_image.daily_slogan(current),
             usage_image.daily_slogan(later_same_day),
         )
-        self.assertEqual(
-            usage_image.daily_slogan(next_day),
-            "最后再改亿点点",
-        )
+        self.assertFalse(usage_image.daily_slogan(next_day).isascii())
 
     def test_design_scheduler_rotates_two_designs_daily(self):
         designs = (
@@ -360,14 +354,16 @@ class UsageImageTests(unittest.TestCase):
         self.assertEqual(names[3:6], names[:3])
         self.assertEqual(set(names[:3]), {"alpha", "beta", "gamma"})
 
-    def test_design_scheduler_does_not_change_language_alternation(self):
+    def test_daily_slogans_repeat_after_28_days_and_alternate_languages(self):
         start = datetime(2026, 7, 18, tzinfo=timezone.utc)
         slogans = [
             usage_image.daily_slogan(
                 start + timedelta(days=offset)
             )
-            for offset in range(28)
+            for offset in range(56)
         ]
+        self.assertEqual(len(set(slogans[:28])), 28)
+        self.assertEqual(slogans[:28], slogans[28:])
         languages = [
             "english" if slogan.isascii() else "chinese"
             for slogan in slogans

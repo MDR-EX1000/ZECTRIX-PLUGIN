@@ -46,17 +46,16 @@ python3 usage_image.py
 - `tmp_v1.png` / `tmp_v2.png` / `tmp_v3.png`：实际推送时按设计生成的临时图片，
   已被 `.gitignore` 排除，不会提交。
 
-Banner 左侧使用按东八区日期轮换的 AI Coding Slogan。同一天重复生成时
-保持不变，英文和中文严格隔天交替；右侧显示东八区更新时间。
+横幅每天换一句，有编程短句，也有关于 AI、时间和判断的小问题。
+[横幅笔记](docs/slogan-notes.md) 收录了每句的简短解读。
+按东八区日期切换，14 条英文与 14 条中文隔天交替，28 天轮一遍。
 项目内置精简的 Noto Sans SC Medium 字体子集（`assets/fonts/NotoSansSC-Slogan-Medium.otf`），
 在 400x300 的 E-Ink 面板上比 Bold 字重更轻、更清晰。
 设置 `SLOGAN_FONT_FILE` 可以使用本机其他中文字体；本地存在 `assets/fonts/msyh.ttc`
 或 `msyhbd.ttc` 时会作为后备字体使用。
 
 图片设计支持注册多个实现。默认的 `rotate` 会按东八区自然日自动选择设计：
-Slogan 仍然保持原有的 14 条轮换和英文/中文隔天交替。当前自动轮换名单固定
-为 V1 和 V2，因此继续严格隔日切换；V3 已注册为手动选择设计，不改变现有
-轮换行为。当前内置设计为：
+V1 和 V2 隔日切换，V3 可手动选择。当前内置设计为：
 
 - `daily-grid`：V1，横向用量网格版，参与自动轮换
 - `ring-gauge`：V2，环形配额仪表盘，参与自动轮换

@@ -1,18 +1,25 @@
 # Slogan Font
 
 `NotoSansSC-Slogan-Medium.otf` is a glyph subset of
-`NotoSansSC-Medium.otf` from the official Noto CJK project. It contains
-only the characters required by `DAILY_SLOGANS` in `usage_image.py`.
+`NotoSansCJKsc-Medium.otf` from the official Noto CJK project. It contains
+the characters required by `CHINESE_SLOGANS` in `usage_image.py`.
 
 Source:
 
 ```text
-https://github.com/notofonts/noto-cjk
+https://github.com/notofonts/noto-cjk/blob/Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Medium.otf
 ```
 
-The original OTF was obtained through Fontsource and converted/subset with
-`fontTools`/`pyftsubset`. The font is distributed under the SIL Open Font
-License 1.1. See `OFL.txt`.
+To refresh the subset after changing the slogans, download the source font
+above and run from the repository root with `fonttools` installed:
+
+```bash
+pyftsubset /path/to/NotoSansCJKsc-Medium.otf \
+  --text="$(python3 -c 'from usage_image import CHINESE_SLOGANS; print("".join(CHINESE_SLOGANS), end="")')" \
+  --output-file=assets/fonts/NotoSansSC-Slogan-Medium.otf --name-IDs='*'
+```
+
+The font is distributed under the SIL Open Font License 1.1. See `OFL.txt`.
 
 The renderer checks fonts in this order:
 
